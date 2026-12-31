@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    12
+    13
 }
 
 #[cfg(not(test))]
@@ -1781,6 +1781,26 @@ extern "C" {
         out_cap: usize,
         out_len: *mut usize,
     ) -> i32;
+    fn microdroid_blood_zone_date(s: i64, out_ptr: *mut i64, out_len: usize) -> i32;
+    fn microdroid_blood_zone_rules(
+        d_ptr: *const u8,
+        d_len: usize,
+        name_ptr: *const u8,
+        name_len: usize,
+        at: i64,
+        out_from: *mut i64,
+        out_to: *mut i64,
+        out_off: *mut i64,
+        out_short: *mut u8,
+        out_short_cap: usize,
+        out_short_len: *mut usize,
+    ) -> i32;
+    fn microdroid_blood_zone_near(
+        m: i32,
+        out_ptr: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32;
 }
 
 #[no_mangle]
@@ -1797,16 +1817,62 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
             microdroid_blood_lang_fill,
         );
         tinydroid_core::casing::register_blood(microdroid_blood_casing_turn);
+        tinydroid_core::zone::register_blood(
+            microdroid_blood_zone_date,
+            microdroid_blood_zone_rules,
+            microdroid_blood_zone_near,
+        );
         u8::from(
             tinydroid_core::certs::blood_active()
                 && tinydroid_core::lang::blood_active()
-                && tinydroid_core::casing::blood_active(),
+                && tinydroid_core::casing::blood_active()
+                && tinydroid_core::zone::blood_active(),
         )
     }
     #[cfg(test)]
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_zone_lookup(
+    path_ptr: *const u8,
+    path_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    at: i64,
+    out_off: *mut i64,
+    out_short: *mut u8,
+    out_short_cap: usize,
+    out_short_len: *mut usize,
+) -> i32 {
+    let Some(path) = (unsafe { slice_str(path_ptr, path_len) }) else {
+        return -1;
+    };
+    let Some(name) = (unsafe { slice_str(name_ptr, name_len) }) else {
+        return -1;
+    };
+    let Ok(data) = std::fs::read(&path) else {
+        return -2;
+    };
+    let Some(z) = tinydroid_core::zone::rules(&data, &name, at) else {
+        return -3;
+    };
+    if !out_off.is_null() {
+        unsafe { *out_off = z.off };
+    }
+    let bytes = z.short.as_bytes();
+    let n = bytes.len().min(out_short_cap);
+    if !out_short.is_null() && n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_short, n);
+        }
+    }
+    if !out_short_len.is_null() {
+        unsafe { *out_short_len = n };
+    }
+    0
 }
 
 #[no_mangle]
@@ -3230,8 +3296,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_12() {
-        assert_eq!(microdroid_abi_version(), 12);
+    fn abi_version_is_13() {
+        assert_eq!(microdroid_abi_version(), 13);
     }
 
     #[test]

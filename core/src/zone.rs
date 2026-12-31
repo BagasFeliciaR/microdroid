@@ -1,10 +1,56 @@
 //! The clock on the wall: how far a time zone is from Greenwich, and what it is called. The rules lie in the image (tzdata), as Android has them.
 use crate::natives::bundle::{data, plain};
 use crate::vm::Vm;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub type BloodZoneDateFn = unsafe extern "C" fn(i64, *mut i64, usize) -> i32;
+pub type BloodZoneRulesFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    i64,
+    *mut i64,
+    *mut i64,
+    *mut i64,
+    *mut u8,
+    usize,
+    *mut usize,
+) -> i32;
+pub type BloodZoneNearFn = unsafe extern "C" fn(i32, *mut u8, usize, *mut usize) -> i32;
+
+static BLOOD_DATE: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_RULES: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_NEAR: AtomicUsize = AtomicUsize::new(0);
+
+/// Register pure-Blood implementations for timezone rules, date conversion, and offset naming.
+pub fn register_blood(
+    date_fn: BloodZoneDateFn,
+    rules_fn: BloodZoneRulesFn,
+    near_fn: BloodZoneNearFn,
+) {
+    BLOOD_DATE.store(date_fn as usize, Ordering::Release);
+    BLOOD_RULES.store(rules_fn as usize, Ordering::Release);
+    BLOOD_NEAR.store(near_fn as usize, Ordering::Release);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_DATE.load(Ordering::Acquire) != 0
+        && BLOOD_RULES.load(Ordering::Acquire) != 0
+        && BLOOD_NEAR.load(Ordering::Acquire) != 0
+}
 
 const RULES: &str = "/apex/com.android.tzdata/etc/tz/tzdata";
 /// Year, month, day, hour, minute, second
 pub fn date(s: i64) -> [i64; 6] {
+    let fp = BLOOD_DATE.load(Ordering::Acquire);
+    if fp != 0 {
+        let f: BloodZoneDateFn = unsafe { std::mem::transmute(fp) };
+        let mut out = [0i64; 6];
+        if unsafe { f(s, out.as_mut_ptr(), out.len()) } == 0 {
+            return out;
+        }
+    }
     let (d, t) = (s.div_euclid(86400), s.rem_euclid(86400));
     let z = d + 719_468;
     let era = z.div_euclid(146_097);
@@ -42,9 +88,41 @@ pub fn here(vm: &mut Vm, at: i64) -> &Zone {
 pub fn offset(vm: &mut Vm, at: i64) -> i64 { here(vm, at).off }
 /// Is there such a zone?
 fn known(vm: &mut Vm, name: &str) -> bool { file(vm).is_some_and(|d| rules(d, name, 0).is_some()) }
-fn rules(d: &[u8], name: &str, at: i64) -> Option<Zone> {
+pub fn rules(d: &[u8], name: &str, at: i64) -> Option<Zone> {
     let (index, data) = (n32(d, 12) as usize, n32(d, 16) as usize);
     crate::mem::at(d, 0, data);
+    let fp = BLOOD_RULES.load(Ordering::Acquire);
+    if fp != 0 {
+        let f: BloodZoneRulesFn = unsafe { std::mem::transmute(fp) };
+        let (mut from, mut to, mut off) = (0i64, 0i64, 0i64);
+        let mut sbuf = [0u8; 64];
+        let mut slen = 0usize;
+        let rc = unsafe {
+            f(
+                d.as_ptr(),
+                d.len(),
+                name.as_bytes().as_ptr(),
+                name.len(),
+                at,
+                &mut from,
+                &mut to,
+                &mut off,
+                sbuf.as_mut_ptr(),
+                sbuf.len(),
+                &mut slen,
+            )
+        };
+        if rc == 0 && slen <= sbuf.len() {
+            return Some(Zone {
+                name: name.into(),
+                from,
+                to,
+                off,
+                short: String::from_utf8_lossy(&sbuf[..slen]).into_owned(),
+            });
+        }
+        return None;
+    }
     let e = d.get(index..data)?.chunks_exact(52).find(|e| e[..40].splitn(2, |c| *c == 0).next() == Some(name.as_bytes()))?;
     let (o, len) = (data + n32(e, 40) as usize, n32(e, 44) as usize);
     crate::mem::at(d, o, len);
@@ -70,7 +148,21 @@ pub fn name(vm: &mut Vm, said: &str, region: &str) -> String {
     "UTC".into()
 }
 /// A zone that is so many minutes east of Greenwich
-fn near(m: i32) -> String { match m { 210 => "Asia/Tehran".into(), 270 => "Asia/Kabul".into(), 330 => "Asia/Kolkata".into(), 345 => "Asia/Kathmandu".into(), 390 => "Asia/Yangon".into(), 570 => "Australia/Darwin".into(), -210 => "America/St_Johns".into(), 0 => "UTC".into(), _ => format!("Etc/GMT{:+}", -(m / 60)) } }
+fn near(m: i32) -> String {
+    let fp = BLOOD_NEAR.load(Ordering::Acquire);
+    if fp != 0 {
+        let f: BloodZoneNearFn = unsafe { std::mem::transmute(fp) };
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        let rc = unsafe { f(m, buf.as_mut_ptr(), buf.len(), &mut len) };
+        if rc == 0 && len <= buf.len() {
+            if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                return s.to_string();
+            }
+        }
+    }
+    match m { 210 => "Asia/Tehran".into(), 270 => "Asia/Kabul".into(), 330 => "Asia/Kolkata".into(), 345 => "Asia/Kathmandu".into(), 390 => "Asia/Yangon".into(), 570 => "Australia/Darwin".into(), -210 => "America/St_Johns".into(), 0 => "UTC".into(), _ => format!("Etc/GMT{:+}", -(m / 60)) }
+}
 
 #[cfg(test)]
 mod tests {

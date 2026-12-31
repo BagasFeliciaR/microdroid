@@ -52,7 +52,7 @@ pub fn lang_seek_span(file: [u8], en: [u8]) -> Option<(u64, u64)> {
     .None
 }
 
-pub fn lang_seek(file: str, en: str) -> Option<str> {
+priv fn lang_seek(file: str, en: str) -> Option<str> {
     let fb = std.bytes.of_str(file)
     let eb = std.bytes.of_str(en)
     let .Some((s, l)) = lang_seek_span(fb.view_of(), eb.view_of()) else {

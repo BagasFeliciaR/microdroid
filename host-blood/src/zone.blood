@@ -1,0 +1,218 @@
+// Pure-Blood port of `core/src/zone.rs`:
+// Android `tzdata` binary lookup (`rules`), civil calendar conversion (`date`),
+// and UTC-offset-to-zone mapping (`near`).
+// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 9).
+
+priv fn zone_div_euclid(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b < 0) { q - 1 } else { q }
+}
+
+priv fn zone_rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if (r < 0) { r + b } else { r }
+}
+
+// Year, month, day, hour, minute, second from Unix epoch seconds.
+pub fn zone_date(s: i64) -> Vec<i64> {
+    let d = zone_div_euclid(s, 86400)
+    let t = zone_rem_euclid(s, 86400)
+    let z = d + 719468
+    let era = zone_div_euclid(z, 146097)
+    let doe = zone_rem_euclid(z, 146097)
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if (mp < 10) { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if (m <= 2) { 1 } else { 0 })
+    let day = doy - (153 * mp + 2) / 5 + 1
+    [y, m, day, t / 3600, (t / 60) % 60, t % 60]
+}
+
+priv fn zone_be_i32(d: [u8], o: u64) -> i64 {
+    if (o + 4 > d.len()) {
+        return 0
+    }
+    let v: u64 = (d[o].to_u64() << 24)
+        | (d[o + 1].to_u64() << 16)
+        | (d[o + 2].to_u64() << 8)
+        | d[o + 3].to_u64()
+    if (v >= 0x80000000) {
+        v.to_i64() - 0x100000000
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn zone_name_eq(d: [u8], rec_start: u64, name: [u8]) -> bool {
+    let n_len: u64 = 0
+    while (n_len < 40 && rec_start + n_len < d.len() && d[rec_start + n_len] != 0) {
+        n_len += 1
+    }
+    if (n_len != name.len()) {
+        return false
+    }
+    for i in 0..n_len {
+        if (d[rec_start + i] != name[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Parse Android `tzdata` blob for `name` at Unix timestamp `at` (seconds).
+// Returns `(from, to, off_seconds, short_name)`.
+pub fn zone_rules(d: [u8], name: [u8], at: i64) -> Option<(i64, i64, i64, str)> {
+    if (d.len() < 24) {
+        return .None
+    }
+    let idx_i = zone_be_i32(d, 12)
+    let data_i = zone_be_i32(d, 16)
+    if (idx_i < 0 || data_i < idx_i || data_i.to_u64() > d.len()) {
+        return .None
+    }
+    let index = idx_i.to_u64()
+    let data = data_i.to_u64()
+    let found_rec: u64 = 0
+    let found = false
+    let pos = index
+    while (pos + 52 <= data) {
+        if (zone_name_eq(d, pos, name)) {
+            found_rec = pos
+            found = true
+            break
+        }
+        pos += 52
+    }
+    if (!found) {
+        return .None
+    }
+    let rel_i = zone_be_i32(d, found_rec + 40)
+    let len_i = zone_be_i32(d, found_rec + 44)
+    if (rel_i < 0 || len_i < 44) {
+        return .None
+    }
+    let o = data + rel_i.to_u64()
+    let len = len_i.to_u64()
+    if (o + len > d.len()) {
+        return .None
+    }
+    let z = d[o..(o + len)]
+    let times_i = zone_be_i32(z, 32)
+    let kinds_i = zone_be_i32(z, 36)
+    if (times_i < 0 || kinds_i <= 0) {
+        return .None
+    }
+    let times = times_i.to_u64()
+    let kinds = kinds_i.to_u64()
+    let kind_off = 44 + times * 4
+    let how_off = 44 + times * 5
+    if (how_off + kinds * 6 > z.len()) {
+        return .None
+    }
+    let n: u64 = 0
+    while (n < times && zone_be_i32(z, 44 + n * 4) <= at) {
+        n += 1
+    }
+    let k: u64 = 0
+    if (n > 0) {
+        if (kind_off + n - 1 >= z.len()) {
+            return .None
+        }
+        k = z[kind_off + n - 1].to_u64()
+    } else {
+        for j in 0..kinds {
+            if (z[how_off + j * 6 + 4] == 0) {
+                k = j
+                break
+            }
+        }
+    }
+    if (k >= kinds || how_off + k * 6 + 5 >= z.len()) {
+        return .None
+    }
+    let short_idx = z[how_off + k * 6 + 5].to_u64()
+    let short_start = how_off + kinds * 6 + short_idx
+    if (short_start > z.len()) {
+        return .None
+    }
+    let short_end = short_start
+    while (short_end < z.len() && z[short_end] != 0) {
+        short_end += 1
+    }
+    let short = std.text.from_utf8_lossy(z[short_start..short_end])
+    let from = if (n > 0) { zone_be_i32(z, 44 + (n - 1) * 4) } else { std.i64.MIN }
+    let to = if (n < times) { zone_be_i32(z, 44 + n * 4) } else { std.i64.MAX }
+    let off = zone_be_i32(z, how_off + k * 6)
+    .Some((from, to, off, short))
+}
+
+// A zone name for `m` minutes east of Greenwich.
+pub fn zone_near(m: i32) -> str {
+    if (m == 210) { return "Asia/Tehran" }
+    if (m == 270) { return "Asia/Kabul" }
+    if (m == 330) { return "Asia/Kolkata" }
+    if (m == 345) { return "Asia/Kathmandu" }
+    if (m == 390) { return "Asia/Yangon" }
+    if (m == 570) { return "Australia/Darwin" }
+    if (m == -210) { return "America/St_Johns" }
+    if (m == 0) { return "UTC" }
+    let h = -(m / 60)
+    if (h >= 0) {
+        "Etc/GMT+$h"
+    } else {
+        "Etc/GMT$h"
+    }
+}
+
+@export("microdroid_blood_zone_date")
+pub fn microdroid_blood_zone_date(s: i64, mut out: [i64]) -> i32 {
+    if (out.len() < 6) {
+        return -1
+    }
+    let d = zone_date(s)
+    for i in 0..6 {
+        out[i] = d[i]
+    }
+    0
+}
+
+@export("microdroid_blood_zone_rules")
+pub fn microdroid_blood_zone_rules(
+    d: [u8],
+    name: [u8],
+    at: i64,
+    mut out_from: i64,
+    mut out_to: i64,
+    mut out_off: i64,
+    mut out_short: [u8],
+    mut out_short_len: u64
+) -> i32 {
+    let .Some((from, to, off, short)) = zone_rules(d, name, at) else {
+        return -1
+    }
+    out_from = from
+    out_to = to
+    out_off = off
+    let b = std.bytes.of_str(short)
+    let n = if (b.len() < out_short.len()) { b.len() } else { out_short.len() }
+    for i in 0..n {
+        out_short[i] = b[i]
+    }
+    out_short_len = n
+    0
+}
+
+@export("microdroid_blood_zone_near")
+pub fn microdroid_blood_zone_near(m: i32, mut out: [u8], mut out_len: u64) -> i32 {
+    let s = zone_near(m)
+    let b = std.bytes.of_str(s)
+    out_len = b.len()
+    if (b.len() > out.len()) {
+        return -2
+    }
+    for i in 0..b.len() {
+        out[i] = b[i]
+    }
+    0
+}

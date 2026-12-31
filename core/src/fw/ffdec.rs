@@ -128,16 +128,20 @@ struct RawYuv {
 enum Cmd {
     Push(Vec<u8>, i64),
     PushSync(Vec<u8>, i64, mpsc::Sender<()>),
-    Flush(mpsc::Sender<()>),
-    Drain(mpsc::Sender<()>),
+    Flush,
+    Drain,
 }
 
 struct State {
     cmds: VecDeque<Cmd>,
     out: VecDeque<RawYuv>,
     pool: Vec<Vec<u8>>,
+    gen: u64,
+    draining: bool,
     stop: bool,
 }
+
+const AVERROR_EOF: c_int = -541478725;
 
 struct Shared {
     dims: AtomicU64,
@@ -166,7 +170,7 @@ impl WorkerCtx {
         }
     }
 
-    fn push(&mut self, data: &[u8], pts: i64, shared: &Shared) {
+    fn push(&mut self, data: &[u8], pts: i64, shared: &Shared, gen: u64) {
         if data.is_empty() {
             return;
         }
@@ -183,14 +187,18 @@ impl WorkerCtx {
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
             *((self.pkt as usize + PKT_PTS_OFF) as *mut i64) = pts;
             *((self.pkt as usize + PKT_DTS_OFF) as *mut i64) = pts;
-            let _ = (self.api.avcodec_send_packet)(self.ctx, self.pkt);
+            let rc = (self.api.avcodec_send_packet)(self.ctx, self.pkt);
+            if rc == AVERROR_EOF {
+                (self.api.avcodec_flush_buffers)(self.ctx);
+                let _ = (self.api.avcodec_send_packet)(self.ctx, self.pkt);
+            }
             (self.api.av_packet_unref)(self.pkt);
             self.update_dims(shared);
-            self.receive_all(shared);
+            self.receive_all(shared, gen);
         }
     }
 
-    fn receive_all(&mut self, shared: &Shared) {
+    fn receive_all(&mut self, shared: &Shared, gen: u64) {
         unsafe {
             while (self.api.avcodec_receive_frame)(self.ctx, self.frame) == 0 {
                 let base = self.frame as usize;
@@ -262,7 +270,7 @@ impl WorkerCtx {
                         Ordering::Relaxed,
                     );
                     if let Ok(mut st) = shared.st.lock() {
-                        if !st.stop {
+                        if !st.stop && st.gen == gen {
                             st.out.push_back(RawYuv {
                                 w: wu,
                                 h: hu,
@@ -271,6 +279,9 @@ impl WorkerCtx {
                                 bt709,
                                 buf,
                             });
+                            shared.cv.notify_all();
+                        } else if !st.stop && st.pool.len() < MAX_POOL {
+                            st.pool.push(buf);
                         }
                     }
                 }
@@ -292,10 +303,16 @@ impl WorkerCtx {
         }
     }
 
-    fn drain(&mut self, shared: &Shared) {
+    fn drain(&mut self, shared: &Shared, gen: u64) {
         unsafe {
             let _ = (self.api.avcodec_send_packet)(self.ctx, std::ptr::null());
-            self.receive_all(shared);
+            self.receive_all(shared, gen);
+        }
+        if let Ok(mut st) = shared.st.lock() {
+            if st.gen == gen {
+                st.draining = false;
+                shared.cv.notify_all();
+            }
         }
     }
 }
@@ -377,6 +394,8 @@ impl FfDecoder {
                 cmds: VecDeque::new(),
                 out: VecDeque::with_capacity(MAX_OUT),
                 pool: Vec::with_capacity(MAX_POOL),
+                gen: 0,
+                draining: false,
                 stop: false,
             }),
             cv: Condvar::new(),
@@ -388,7 +407,7 @@ impl FfDecoder {
             .spawn(move || {
                 let mut wctx = wctx;
                 loop {
-                    let cmd = {
+                    let (cmd, gen) = {
                         let Ok(mut st) = worker_shared.st.lock() else {
                             break;
                         };
@@ -398,13 +417,13 @@ impl FfDecoder {
                             }
                             if let Some(front) = st.cmds.front() {
                                 let ready = match front {
-                                    Cmd::Flush(_) | Cmd::Drain(_) => true,
+                                    Cmd::Flush | Cmd::Drain => true,
                                     Cmd::Push(_, _) | Cmd::PushSync(_, _, _) => {
                                         st.out.len() < MAX_OUT
                                     }
                                 };
                                 if ready {
-                                    break st.cmds.pop_front();
+                                    break (st.cmds.pop_front(), st.gen);
                                 }
                             }
                             st = match worker_shared.cv.wait(st) {
@@ -415,19 +434,13 @@ impl FfDecoder {
                     };
                     let Some(cmd) = cmd else { continue };
                     match cmd {
-                        Cmd::Push(data, pts) => wctx.push(&data, pts, &worker_shared),
+                        Cmd::Push(data, pts) => wctx.push(&data, pts, &worker_shared, gen),
                         Cmd::PushSync(data, pts, ack) => {
-                            wctx.push(&data, pts, &worker_shared);
+                            wctx.push(&data, pts, &worker_shared, gen);
                             let _ = ack.send(());
                         }
-                        Cmd::Flush(ack) => {
-                            wctx.flush(&worker_shared);
-                            let _ = ack.send(());
-                        }
-                        Cmd::Drain(ack) => {
-                            wctx.drain(&worker_shared);
-                            let _ = ack.send(());
-                        }
+                        Cmd::Flush => wctx.flush(&worker_shared),
+                        Cmd::Drain => wctx.drain(&worker_shared, gen),
                     }
                 }
             })
@@ -466,7 +479,7 @@ impl FfDecoder {
                     self.shared.cv.notify_one();
                 }
             }
-            let _ = ack_rx.recv_timeout(Duration::from_millis(50));
+            let _ = ack_rx.recv_timeout(Duration::from_millis(15));
         } else if let Ok(mut st) = self.shared.st.lock() {
             if !st.stop {
                 st.cmds.push_back(Cmd::Push(data.to_vec(), pts));
@@ -476,21 +489,19 @@ impl FfDecoder {
     }
 
     pub fn drain(&mut self) {
-        let (ack_tx, ack_rx) = mpsc::channel();
         if let Ok(mut st) = self.shared.st.lock() {
             if !st.stop {
-                st.cmds.push_back(Cmd::Drain(ack_tx));
+                st.draining = true;
+                st.cmds.push_back(Cmd::Drain);
                 self.shared.cv.notify_one();
-            } else {
-                return;
             }
         }
-        let _ = ack_rx.recv_timeout(Duration::from_millis(200));
     }
 
     pub fn flush(&mut self) {
-        let (ack_tx, ack_rx) = mpsc::channel();
         if let Ok(mut st) = self.shared.st.lock() {
+            st.gen = st.gen.wrapping_add(1);
+            st.draining = false;
             st.cmds.clear();
             while let Some(raw) = st.out.pop_front() {
                 if st.pool.len() < MAX_POOL {
@@ -498,20 +509,29 @@ impl FfDecoder {
                 }
             }
             if !st.stop {
-                st.cmds.push_back(Cmd::Flush(ack_tx));
-                self.shared.cv.notify_one();
-            } else {
-                return;
+                st.cmds.push_back(Cmd::Flush);
             }
+            self.shared.cv.notify_all();
         }
-        let _ = ack_rx.recv_timeout(Duration::from_millis(100));
     }
 
     pub fn frame(&mut self) -> Option<Rc<Shot>> {
         let raw = {
             let mut st = self.shared.st.lock().ok()?;
+            let deadline = std::time::Instant::now() + Duration::from_millis(25);
+            while st.out.is_empty() && !st.stop && (st.draining || st.cmds.len() >= 4) {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let wait_for = rem.min(Duration::from_millis(20));
+                st = match self.shared.cv.wait_timeout(st, wait_for) {
+                    Ok((s, _)) => s,
+                    Err(_) => return None,
+                };
+            }
             let r = st.out.pop_front()?;
-            self.shared.cv.notify_one();
+            self.shared.cv.notify_all();
             r
         };
         let shot = Frame::from_yuv420p_packed(raw.w, raw.h, raw.pts, raw.full, raw.bt709, &raw.buf);
@@ -554,5 +574,16 @@ mod tests {
         hevc.flush();
         hevc.drain();
         drop(hevc);
+    }
+
+    #[test]
+    fn ffdec_drain_and_flush_never_block() {
+        let mut d = FfDecoder::open(false).expect("H.264 libavcodec.so.63 open failed");
+        let t0 = std::time::Instant::now();
+        d.drain();
+        d.flush();
+        d.drain();
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        drop(d);
     }
 }

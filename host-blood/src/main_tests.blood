@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 12" {
+test "abi version is 13" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 12)
+        assert(CoreFfi.abi_version() == 13)
     }
 }
 
@@ -626,5 +626,46 @@ test "casing_turn_via_core_uses_blood_hook" {
 
         let rc3 = CoreFfi.casing_turn_utf8_core(std.bytes.of_str("άλφα μαΐου ρόιδο"), 1, std.bytes.of_str("el"), mut out, mut out_len)
         assert(rc3 == 0 && decode_err(out, out_len) == "ΑΛΦΑ ΜΑΪΟΥ ΡΟΪΔΟ")
+    }
+}
+
+test "zone_date_and_near_rules" {
+    let d1 = zone_date(1600000000)
+    assert(d1[0] == 2020 && d1[1] == 9 && d1[2] == 13 && d1[3] == 12 && d1[4] == 26 && d1[5] == 40)
+    let d0 = zone_date(0)
+    assert(d0[0] == 1970 && d0[1] == 1 && d0[2] == 1 && d0[3] == 0 && d0[4] == 0 && d0[5] == 0)
+    let dm = zone_date(-86400)
+    assert(dm[0] == 1969 && dm[1] == 12 && dm[2] == 31 && dm[3] == 0 && dm[4] == 0 && dm[5] == 0)
+    assert(zone_near(-300) == "Etc/GMT+5")
+    assert(zone_near(330) == "Asia/Kolkata")
+    assert(zone_near(0) == "UTC")
+    assert(zone_near(420) == "Etc/GMT-7")
+}
+
+test "zone_lookup_via_core_uses_blood_hook_on_real_tzdata" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let tz = std.bytes.of_str("../image/apex/com.android.tzdata/etc/tz/tzdata")
+        let off: i64 = 0
+        let sbuf = Vec.filled<u8>(64, 0)
+        let slen: u64 = 0
+
+        let r1 = CoreFfi.zone_lookup_core(tz.view_of(), std.bytes.of_str("Asia/Jakarta"), 1600000000, mut off, mut sbuf, mut slen)
+        assert(r1 == 0 && off == 25200 && decode_err(sbuf, slen) == "WIB")
+
+        let r2 = CoreFfi.zone_lookup_core(tz.view_of(), std.bytes.of_str("Europe/Berlin"), 1600000000, mut off, mut sbuf, mut slen)
+        assert(r2 == 0 && off == 7200 && decode_err(sbuf, slen) == "CEST")
+
+        let r3 = CoreFfi.zone_lookup_core(tz.view_of(), std.bytes.of_str("Europe/Berlin"), 1610000000, mut off, mut sbuf, mut slen)
+        assert(r3 == 0 && off == 3600 && decode_err(sbuf, slen) == "CET")
+
+        let r4 = CoreFfi.zone_lookup_core(tz.view_of(), std.bytes.of_str("America/New_York"), 1610000000, mut off, mut sbuf, mut slen)
+        assert(r4 == 0 && off == -18000)
+
+        let r5 = CoreFfi.zone_lookup_core(tz.view_of(), std.bytes.of_str("Asia/Kathmandu"), 1610000000, mut off, mut sbuf, mut slen)
+        assert(r5 == 0 && off == 20700)
+
+        let r6 = CoreFfi.zone_lookup_core(tz.view_of(), std.bytes.of_str("Mars/Base"), 5, mut off, mut sbuf, mut slen)
+        assert(r6 != 0)
     }
 }
