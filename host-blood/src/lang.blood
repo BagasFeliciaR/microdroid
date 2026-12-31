@@ -1,0 +1,251 @@
+// Pure-Blood port of `core/src/lang.rs`:
+// translation lookup (`seek`), plural rule matcher (`form`), and placeholder formatter (`fill`).
+// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 7).
+
+priv fn lang_bytes_eq(a: [u8], a_start: u64, a_len: u64, b: [u8]) -> bool {
+    if (a_len != b.len()) {
+        return false
+    }
+    for i in 0..a_len {
+        if (a[a_start + i] != b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Scans a translation file into (key, value) line pairs, skipping empty and `#` comment lines.
+// Returns the byte span `(start, len)` of the translated value inside `file`.
+pub fn lang_seek_span(file: [u8], en: [u8]) -> Option<(u64, u64)> {
+    let total = file.len()
+    let pos: u64 = 0
+    let have_key = false
+    let key_start: u64 = 0
+    let key_len: u64 = 0
+    while (pos < total) {
+        let line_start = pos
+        while (pos < total && file[pos] != 10) {
+            pos += 1
+        }
+        let line_end = pos
+        if (pos < total && file[pos] == 10) {
+            pos += 1
+        }
+        if (line_end > line_start && file[line_end - 1] == 13) {
+            line_end -= 1
+        }
+        let line_len = line_end - line_start
+        if (line_len == 0 || file[line_start] == 35) {
+            continue
+        }
+        if (!have_key) {
+            key_start = line_start
+            key_len = line_len
+            have_key = true
+        } else {
+            if (lang_bytes_eq(file, key_start, key_len, en)) {
+                return .Some((line_start, line_len))
+            }
+            have_key = false
+        }
+    }
+    .None
+}
+
+pub fn lang_seek(file: str, en: str) -> Option<str> {
+    let fb = std.bytes.of_str(file)
+    let eb = std.bytes.of_str(en)
+    let .Some((s, l)) = lang_seek_span(fb.view_of(), eb.view_of()) else {
+        return .None
+    }
+    let out = std.text.from_utf8_slice(fb.view_of()[s..(s + l)]) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(out)
+}
+
+priv fn lang_tok_matches(w: str, n: str) -> bool {
+    if (w.starts_with("*")) {
+        n.ends_with(w[1..w.len()])
+    } else {
+        n == w
+    }
+}
+
+priv fn lang_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while (i < b.len()) {
+        while (i < b.len() && (b[i] == 32 || b[i] == 9)) {
+            i += 1
+        }
+        let start = i
+        while (i < b.len() && b[i] != 32 && b[i] != 9) {
+            i += 1
+        }
+        if (i > start) {
+            let tok_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(b.view_of()[start..i])?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if (tok_opt is .Some(tok)) {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+pub fn lang_form(rule: str, n: str) -> u64 {
+    let eff = if (rule == "plurals") { "1" } else { rule }
+    let parts = eff.split("|")
+    for idx in 0..parts.len() {
+        let toks = lang_split_ws(parts[idx])
+        let matched = false
+        let excluded = false
+        for j in 0..toks.len() {
+            let tok = toks[j]
+            if (tok.starts_with("-")) {
+                if (lang_tok_matches(tok[1..tok.len()], n)) {
+                    excluded = true
+                }
+            } else if (lang_tok_matches(tok, n)) {
+                matched = true
+            }
+        }
+        if (matched && !excluded) {
+            return idx
+        }
+    }
+    std.u64.MAX
+}
+
+pub fn lang_fill(t: str, rule: str, with: Vec<str>) -> str {
+    let out = ""
+    let rest = t.clone()
+    loop {
+        let open_pos = rest.find("{") catch {
+            NotFound { .. } => {
+                out.push(rest)
+                break
+            }
+        }
+        out.push(rest[0..open_pos])
+        let after_open = rest[(open_pos + 1)..rest.len()].clone()
+        let body = ""
+        let next_rest = ""
+        let close_pos = after_open.find("}") catch {
+            NotFound { .. } => after_open.len()
+        }
+        if (close_pos < after_open.len()) {
+            body = after_open[0..close_pos].clone()
+            next_rest = after_open[(close_pos + 1)..after_open.len()].clone()
+        } else {
+            body = after_open
+            next_rest = ""
+        }
+        let segs = body.split("|")
+        let v = ""
+        if (segs.len() > 0) {
+            let idx_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(segs[0])?)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if (idx_opt is .Some(idx)) {
+                if (idx < with.len()) {
+                    v = with[idx].clone()
+                }
+            }
+        }
+        if (segs.len() > 1) {
+            let f = lang_form(rule, v)
+            let word_count = segs.len() - 1
+            if (f < word_count) {
+                out.push(segs[1 + f])
+            } else {
+                out.push(segs[segs.len() - 1])
+            }
+        } else {
+            out.push(v)
+        }
+        rest = next_rest
+    }
+    out
+}
+
+@export("microdroid_blood_lang_seek")
+pub fn microdroid_blood_lang_seek(
+    file: [u8],
+    en: [u8],
+    mut out_start: u64,
+    mut out_len: u64
+) -> i32 {
+    let .Some((s, l)) = lang_seek_span(file, en) else {
+        out_start = 0
+        out_len = 0
+        return -1
+    }
+    out_start = s
+    out_len = l
+    0
+}
+
+@export("microdroid_blood_lang_form")
+pub fn microdroid_blood_lang_form(rule: [u8], n: [u8]) -> u64 {
+    let rs = std.text.from_utf8_slice(rule) catch {
+        std.Malformed { .. } => return std.u64.MAX
+    }
+    let ns = std.text.from_utf8_slice(n) catch {
+        std.Malformed { .. } => return std.u64.MAX
+    }
+    lang_form(rs, ns)
+}
+
+@export("microdroid_blood_lang_fill")
+pub fn microdroid_blood_lang_fill(
+    t: [u8],
+    rule: [u8],
+    args_joined: [u8],
+    mut out: [u8],
+    mut out_len: u64
+) -> i32 {
+    let ts = std.text.from_utf8_slice(t) catch {
+        std.Malformed { .. } => {
+            out_len = 0
+            return -1
+        }
+    }
+    let rs = std.text.from_utf8_slice(rule) catch {
+        std.Malformed { .. } => {
+            out_len = 0
+            return -1
+        }
+    }
+    let with: Vec<str> = []
+    if (!args_joined.is_empty()) {
+        let joined = std.text.from_utf8_slice(args_joined) catch {
+            std.Malformed { .. } => {
+                out_len = 0
+                return -1
+            }
+        }
+        let parts = joined.split("\u{1}")
+        for i in 0..parts.len() {
+            with.push(parts[i].clone())
+        }
+    }
+    let formatted = lang_fill(ts, rs, with)
+    let bytes = std.bytes.of_str(formatted)
+    out_len = bytes.len()
+    if (bytes.len() > out.len()) {
+        return -2
+    }
+    for i in 0..bytes.len() {
+        out[i] = bytes[i]
+    }
+    0
+}

@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    10
+    12
 }
 
 #[cfg(not(test))]
@@ -1746,6 +1746,41 @@ extern "C" {
         out_cap: usize,
         out_len: *mut usize,
     ) -> i32;
+    fn microdroid_blood_lang_seek(
+        file_ptr: *const u8,
+        file_len: usize,
+        en_ptr: *const u8,
+        en_len: usize,
+        out_start: *mut u64,
+        out_len: *mut u64,
+    ) -> i32;
+    fn microdroid_blood_lang_form(
+        rule_ptr: *const u8,
+        rule_len: usize,
+        n_ptr: *const u8,
+        n_len: usize,
+    ) -> u64;
+    fn microdroid_blood_lang_fill(
+        t_ptr: *const u8,
+        t_len: usize,
+        rule_ptr: *const u8,
+        rule_len: usize,
+        args_ptr: *const u8,
+        args_len: usize,
+        out_ptr: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32;
+    fn microdroid_blood_casing_turn(
+        old_ptr: *const u16,
+        old_len: usize,
+        up: u8,
+        lang_ptr: *const u8,
+        lang_len: usize,
+        out_ptr: *mut u16,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32;
 }
 
 #[no_mangle]
@@ -1756,12 +1791,86 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
             microdroid_blood_certs_sig_block,
             microdroid_blood_certs_pkcs7,
         );
-        u8::from(tinydroid_core::certs::blood_active())
+        tinydroid_core::lang::register_blood(
+            microdroid_blood_lang_seek,
+            microdroid_blood_lang_form,
+            microdroid_blood_lang_fill,
+        );
+        tinydroid_core::casing::register_blood(microdroid_blood_casing_turn);
+        u8::from(
+            tinydroid_core::certs::blood_active()
+                && tinydroid_core::lang::blood_active()
+                && tinydroid_core::casing::blood_active(),
+        )
     }
     #[cfg(test)]
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_casing_turn_utf8(
+    s_ptr: *const u8,
+    s_len: usize,
+    up: u8,
+    lang_ptr: *const u8,
+    lang_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let Some(s) = (unsafe { slice_str(s_ptr, s_len) }) else {
+        return -1;
+    };
+    let lang = (unsafe { slice_str(lang_ptr, lang_len) }).unwrap_or_else(|| "en".to_string());
+    let u16s: Vec<u16> = s.encode_utf16().collect();
+    let turned = tinydroid_core::casing::turn(&u16s, up != 0, &lang);
+    let out_s = String::from_utf16_lossy(&turned);
+    let bytes = out_s.as_bytes();
+    let n = bytes.len().min(out_cap);
+    if !out_buf.is_null() && n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, n);
+        }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = n };
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_lang_fill(
+    t_ptr: *const u8,
+    t_len: usize,
+    args_ptr: *const u8,
+    args_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let Some(t) = (unsafe { slice_str(t_ptr, t_len) }) else {
+        return -1;
+    };
+    let args_s = (unsafe { slice_str(args_ptr, args_len) }).unwrap_or_default();
+    let args: Vec<&str> = if args_s.is_empty() {
+        vec![]
+    } else {
+        args_s.split('\u{1}').collect()
+    };
+    let formatted = tinydroid_core::lang::fill(&t, &args);
+    let bytes = formatted.as_bytes();
+    let n = bytes.len().min(out_cap);
+    if !out_buf.is_null() && n > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, n);
+        }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = n };
+    }
+    0
 }
 
 #[no_mangle]
@@ -3121,8 +3230,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_10() {
-        assert_eq!(microdroid_abi_version(), 10);
+    fn abi_version_is_12() {
+        assert_eq!(microdroid_abi_version(), 12);
     }
 
     #[test]

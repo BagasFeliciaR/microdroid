@@ -1,8 +1,62 @@
 // Parts follow ICU (Unicode License), see NOTICE
 //! Capitals and small letters of whole texts. Turkish, Lithuanian and Greek have rules of their own, and they are those of ICU.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub type BloodCasingTurnFn = unsafe extern "C" fn(
+    *const u16,
+    usize,
+    u8,
+    *const u8,
+    usize,
+    *mut u16,
+    usize,
+    *mut usize,
+) -> i32;
+
+static BLOOD_TURN: AtomicUsize = AtomicUsize::new(0);
+
+/// Register pure-Blood implementation for Unicode/locale case conversion.
+pub fn register_blood(turn_fn: BloodCasingTurnFn) {
+    BLOOD_TURN.store(turn_fn as usize, Ordering::Release);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_TURN.load(Ordering::Acquire) != 0
+}
+
 /// `lang`: two letters. Halves of a pair that stand alone stay as they are.
 pub fn turn(old: &[u16], up: bool, lang: &str) -> Vec<u16> {
+    let fp = BLOOD_TURN.load(Ordering::Acquire);
+    if fp != 0 {
+        let f: BloodCasingTurnFn = unsafe { std::mem::transmute(fp) };
+        let mut cap = (old.len() + 16).max(64);
+        loop {
+            let mut buf = vec![0u16; cap];
+            let mut out_len = 0usize;
+            let rc = unsafe {
+                f(
+                    old.as_ptr(),
+                    old.len(),
+                    u8::from(up),
+                    lang.as_bytes().as_ptr(),
+                    lang.len(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut out_len,
+                )
+            };
+            if rc == -2 && out_len > cap && out_len <= (1 << 22) {
+                cap = out_len;
+                continue;
+            }
+            if rc == 0 && out_len <= buf.len() {
+                buf.truncate(out_len);
+                return buf;
+            }
+            break;
+        }
+    }
     let mut v: Vec<u16> = Vec::with_capacity(old.len());
     let mut run = String::new();
     let end = |run: &mut String, v: &mut Vec<u16>| {

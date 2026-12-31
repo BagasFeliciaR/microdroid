@@ -7,6 +7,27 @@ include!(concat!(env!("OUT_DIR"), "/lang.rs"));
 /// Which of the files it is; none of them: English
 static NOW: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+pub type BloodLangSeekFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut u64, *mut u64) -> i32;
+pub type BloodLangFormFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> u64;
+pub type BloodLangFillFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
+
+static BLOOD_SEEK: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_FORM: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_FILL: AtomicUsize = AtomicUsize::new(0);
+
+/// Register pure-Blood implementations for translation lookup, plural rules, and formatting.
+pub fn register_blood(seek_fn: BloodLangSeekFn, form_fn: BloodLangFormFn, fill_fn: BloodLangFillFn) {
+    BLOOD_SEEK.store(seek_fn as usize, std::sync::atomic::Ordering::Release);
+    BLOOD_FORM.store(form_fn as usize, std::sync::atomic::Ordering::Release);
+    BLOOD_FILL.store(fill_fn as usize, std::sync::atomic::Ordering::Release);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_SEEK.load(std::sync::atomic::Ordering::Acquire) != 0
+        && BLOOD_FORM.load(std::sync::atomic::Ordering::Acquire) != 0
+        && BLOOD_FILL.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// From now on in the first of these languages (`id-ID,en-US`) that there are texts in. A file for a country (`pt-BR`) comes before the one for the whole language (`pt`).
 pub fn speak(tags: &str) {
     let of = |tag: &str| (0..FILES.len()).filter(|i| FILES[*i].0.split('-').all(|p| tag.split('-').any(|t| t == p))).max_by_key(|i| FILES[*i].0.len());
@@ -17,6 +38,13 @@ pub fn name() -> &'static str { FILES.get(NOW.load(Relaxed)).map_or("en", |f| f.
 /// A text in the language of the device, or as it is if nobody has translated it. Takes nothing from the heap: the last words of a program that has broken it are found here, too.
 pub fn find(en: &str) -> &str { FILES.get(NOW.load(Relaxed)).and_then(|f| seek(f.1, en)).unwrap_or(en) }
 fn seek(file: &'static str, en: &str) -> Option<&'static str> {
+    let fp = BLOOD_SEEK.load(std::sync::atomic::Ordering::Acquire);
+    if fp != 0 {
+        let f: BloodLangSeekFn = unsafe { std::mem::transmute(fp) };
+        let (mut start, mut len) = (0u64, 0u64);
+        let rc = unsafe { f(file.as_bytes().as_ptr(), file.len(), en.as_bytes().as_ptr(), en.len(), &mut start, &mut len) };
+        return if rc == 0 { file.get(start as usize..(start + len) as usize) } else { None };
+    }
     let mut l = file.lines().filter(|l| !l.is_empty() && !l.starts_with('#'));
     while let (Some(a), Some(b)) = (l.next(), l.next()) { if a == en { return Some(b); } }
     None
@@ -31,6 +59,41 @@ pub fn page(t: &str) -> String {
 }
 /// Puts `with` into the places of a text: `{0}` is the first of them, `{0|file|files}` the word that goes with the number which is the first of them.
 pub fn fill(t: &str, with: &[&str]) -> String {
+    let fp = BLOOD_FILL.load(std::sync::atomic::Ordering::Acquire);
+    if fp != 0 {
+        let f: BloodLangFillFn = unsafe { std::mem::transmute(fp) };
+        let rule = find("plurals");
+        let joined = if with.is_empty() { String::new() } else { with.join("\u{1}") };
+        let mut cap = (t.len() + joined.len() + 64).max(256);
+        loop {
+            let mut buf = vec![0u8; cap];
+            let mut out_len = 0usize;
+            let rc = unsafe {
+                f(
+                    t.as_bytes().as_ptr(),
+                    t.len(),
+                    rule.as_bytes().as_ptr(),
+                    rule.len(),
+                    joined.as_bytes().as_ptr(),
+                    joined.len(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut out_len,
+                )
+            };
+            if rc == -2 && out_len > cap && out_len <= (1 << 20) {
+                cap = out_len;
+                continue;
+            }
+            if rc == 0 && out_len <= buf.len() {
+                buf.truncate(out_len);
+                if let Ok(s) = String::from_utf8(buf) {
+                    return s;
+                }
+            }
+            break;
+        }
+    }
     let mut s = String::with_capacity(t.len() + with.iter().map(|w| w.len()).sum::<usize>());
     let mut rest = t;
     while let Some((a, b)) = rest.split_once('{') {
@@ -48,6 +111,12 @@ pub fn fill(t: &str, with: &[&str]) -> String {
 /// Which word goes with a number. The rule of a language is a translation of `plurals` and has a part for every word but the last, with `|` between them: `1` is this number, `*1` every
 /// one that ends so, `-*11` takes these out again. Without a rule it is that of English: one, and all others.
 fn form(rule: &str, n: &str) -> usize {
+    let fp = BLOOD_FORM.load(std::sync::atomic::Ordering::Acquire);
+    if fp != 0 {
+        let f: BloodLangFormFn = unsafe { std::mem::transmute(fp) };
+        let r = unsafe { f(rule.as_bytes().as_ptr(), rule.len(), n.as_bytes().as_ptr(), n.len()) };
+        return if r == u64::MAX { usize::MAX } else { r as usize };
+    }
     let rule = if rule == "plurals" { "1" } else { rule };
     let is = |w: &str| w.strip_prefix('*').map_or(n == w, |end| n.ends_with(end));
     rule.split('|').position(|r| r.split_whitespace().any(is) && !r.split_whitespace().filter_map(|w| w.strip_prefix('-')).any(is)).unwrap_or(usize::MAX)

@@ -33,7 +33,7 @@ pub fn main() -> u8 {
                 return 0
             }
             if (opts.show_version) {
-                write_line("microdroid 0.10.0 (ABI v$abi)")
+                write_line("microdroid 0.12.0 (ABI v$abi)")
                 return 0
             }
             if (!opts.inspect_path.is_empty()) {
@@ -52,9 +52,9 @@ pub fn main() -> u8 {
             if (opts.ws_fds.is_empty() && opts.daemon_fd < 0) {
                 let dd = get_data_dir()
                 if (opts.mcp) {
-                    std.sys.Stdio.eprintln("microdroid 0.10.0 (ABI v$abi) --mcp data=$dd")
+                    std.sys.Stdio.eprintln("microdroid 0.12.0 (ABI v$abi) --mcp data=$dd")
                 } else {
-                    write_line("microdroid 0.10.0 (ABI v$abi)")
+                    write_line("microdroid 0.12.0 (ABI v$abi)")
                     write_line("config: ${cfg.w}x${cfg.h}@${cfg.dpi}dpi, ram=${cfg.ram_mb}MB, budget=${cfg.budget_mb}MB, net=${opts.net}")
                     write_line("data: $dd")
                 }

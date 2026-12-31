@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 10" {
+test "abi version is 12" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 10)
+        assert(CoreFfi.abi_version() == 12)
     }
 }
 
@@ -501,5 +501,130 @@ test "certs_read_apk_uses_blood_hook_on_real_apk" {
             mut first_len
         )
         assert(rc == 0 && scheme >= 1 && count >= 1 && first_len > 100)
+    }
+}
+
+test "lang_seek_pairs_of_lines" {
+    let f = "# about this file\n\nOpen\nBuka\n\n# a comment\nClose\r\nTutup\r\n\n"
+    let .Some(v1) = lang_seek(f, "Open") else { assert(false); return }
+    assert(v1 == "Buka")
+    let .Some(v2) = lang_seek(f, "Close") else { assert(false); return }
+    assert(v2 == "Tutup")
+    assert(lang_seek(f, "Buka").is_none())
+    assert(lang_seek(f, "Clos").is_none())
+}
+
+test "lang_form_english_and_russian_plurals" {
+    let ru = "*1 -*11 | *2 *3 *4 -*12 -*13 -*14"
+    assert(lang_form(ru, "1") == 0)
+    assert(lang_form(ru, "21") == 0)
+    assert(lang_form(ru, "101") == 0)
+    assert(lang_form(ru, "11") == std.u64.MAX)
+    assert(lang_form(ru, "111") == std.u64.MAX)
+    assert(lang_form(ru, "2") == 1)
+    assert(lang_form(ru, "34") == 1)
+    assert(lang_form(ru, "12") == std.u64.MAX)
+    assert(lang_form(ru, "5") == std.u64.MAX)
+    assert(lang_form(ru, "0") == std.u64.MAX)
+}
+
+test "lang_fill_places_and_plurals" {
+    assert(lang_fill("Copy {0} to {1}", "plurals", ["a", "b"]) == "Copy a to b")
+    assert(lang_fill("{1}: {0}{0}", "plurals", ["a", "b"]) == "b: aa")
+    assert(lang_fill("{0}, {1}.", "plurals", ["{1}"]) == "{1}, .")
+    assert(lang_fill("", "plurals", []) == "")
+    assert(lang_fill("{0} {0|file|files}", "plurals", ["0"]) == "0 files")
+    assert(lang_fill("{0} {0|file|files}", "plurals", ["1"]) == "1 file")
+    assert(lang_fill("{0} {0|file|files}", "plurals", ["2"]) == "2 files")
+    assert(lang_fill("{0} {0|file|files}", "plurals", ["11"]) == "11 files")
+    assert(lang_fill("{0} {0|file|files}", "plurals", ["21"]) == "21 files")
+}
+
+test "lang_fill_via_core_uses_blood_hook" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let out = Vec.filled<u8>(256, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.lang_fill_core(
+            std.bytes.of_str("Install {0} ({1} {1|file|files})?"),
+            std.bytes.of_str("TikTok\u{1}2"),
+            mut out,
+            mut out_len
+        )
+        assert(rc == 0)
+        assert(decode_err(out, out_len) == "Install TikTok (2 files)?")
+    }
+}
+
+priv fn casing_say(s: str, up: bool, lang: str) -> str {
+    let b = std.bytes.of_str(s)
+    let u16s: Vec<u16> = []
+    let i: u64 = 0
+    while (i < b.len()) {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        if (cp <= 0xFFFF) {
+            u16s.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000
+            u16s.push((0xD800 + (v >> 10)).to_u16())
+            u16s.push((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+        i += dec.len
+    }
+    let out16 = casing_turn_utf16(u16s.view_of(), up, lang)
+    let res = ""
+    let j: u64 = 0
+    while (j < out16.len()) {
+        let u = out16[j].to_u32()
+        if (u >= 0xD800 && u <= 0xDBFF && j + 1 < out16.len()) {
+            let lo = out16[j + 1].to_u32()
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                std.text.push_scalar(mut res, 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
+                j += 2
+                continue
+            }
+        }
+        std.text.push_scalar(mut res, u)
+        j += 1
+    }
+    res
+}
+
+test "casing_turkish_and_english_rules" {
+    assert(casing_say("istanbul ı", true, "tr") == "İSTANBUL I")
+    assert(casing_say("ISTANBUL İ I\u{307}", false, "tr") == "ıstanbul i i")
+    assert(casing_say("Iİ", false, "en") == "ii\u{307}")
+}
+
+test "casing_lithuanian_rules" {
+    assert(casing_say("Ì I\u{301} J", false, "lt") == "i\u{307}\u{300} i\u{307}\u{301} j")
+    assert(casing_say("i\u{307}\u{300}", true, "lt") == "I\u{300}")
+}
+
+test "casing_greek_and_surrogates_rules" {
+    assert(casing_say("άλφα μαΐου ρόιδο", true, "el") == "ΑΛΦΑ ΜΑΪΟΥ ΡΟΪΔΟ")
+    assert(casing_say("ΟΔΟΣ", false, "el") == "οδος")
+    assert(casing_say("x\u{390}", true, "el") == "XΪ")
+    assert(casing_say("ή", true, "el") == "Η\u{301}")
+    let s: Vec<u16> = [0x78, 0xD800, 0x79]
+    let out = casing_turn_utf16(s.view_of(), true, "en")
+    assert(out.len() == 3 && out[0] == 0x58 && out[1] == 0xD800 && out[2] == 0x59)
+}
+
+test "casing_turn_via_core_uses_blood_hook" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let out = Vec.filled<u8>(256, 0)
+        let out_len: u64 = 0
+
+        let rc1 = CoreFfi.casing_turn_utf8_core(std.bytes.of_str("istanbul ı"), 1, std.bytes.of_str("tr"), mut out, mut out_len)
+        assert(rc1 == 0 && decode_err(out, out_len) == "İSTANBUL I")
+
+        let rc2 = CoreFfi.casing_turn_utf8_core(std.bytes.of_str("Ì I\u{301} J"), 0, std.bytes.of_str("lt"), mut out, mut out_len)
+        assert(rc2 == 0 && decode_err(out, out_len) == "i\u{307}\u{300} i\u{307}\u{301} j")
+
+        let rc3 = CoreFfi.casing_turn_utf8_core(std.bytes.of_str("άλφα μαΐου ρόιδο"), 1, std.bytes.of_str("el"), mut out, mut out_len)
+        assert(rc3 == 0 && decode_err(out, out_len) == "ΑΛΦΑ ΜΑΪΟΥ ΡΟΪΔΟ")
     }
 }
