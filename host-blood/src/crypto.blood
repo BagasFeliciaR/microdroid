@@ -1,0 +1,132 @@
+// Pure-Blood RFC 3174 SHA-1, RFC 4648 Base64, and RFC 6455 WebSocket accept key
+
+@overflow(wrap)
+priv fn add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32 - n))
+}
+
+pub fn sha1(data: [u8]) -> Vec<u8> {
+    let msg = Vec.with_capacity<u8>(data.len() + 72)
+    for i in 0..data.len() {
+        msg.push(data[i])
+    }
+    let bit_len = data.len() * 8
+    msg.push(0x80)
+    while ((msg.len() % 64) != 56) {
+        msg.push(0)
+    }
+    for s in 0..8 {
+        let shift = 56 - (s * 8)
+        msg.push(((bit_len >> shift) & 0xff).to_u8())
+    }
+
+    let h0: u32 = 0x67452301
+    let h1: u32 = 0xefcdab89
+    let h2: u32 = 0x98badcfe
+    let h3: u32 = 0x10325476
+    let h4: u32 = 0xc3d2e1f0
+
+    let w = Vec.filled<u32>(80, 0)
+    let off: u64 = 0
+    while (off < msg.len()) {
+        for i in 0..16 {
+            let b = off + (i * 4)
+            w[i] = (msg[b].to_u32() << 24)
+                | (msg[b + 1].to_u32() << 16)
+                | (msg[b + 2].to_u32() << 8)
+                | msg[b + 3].to_u32()
+        }
+        for i in 16..80 {
+            w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+
+        for i in 0..80 {
+            let f: u32 = 0
+            let k: u32 = 0
+            if (i < 20) {
+                f = (b & c) | ((b ^ 0xffffffff) & d)
+                k = 0x5a827999
+            } else if (i < 40) {
+                f = b ^ c ^ d
+                k = 0x6ed9eba1
+            } else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdc
+            } else {
+                f = b ^ c ^ d
+                k = 0xca62c1d6
+            }
+            let tmp = add32(add32(rotl32(a, 5), f), add32(add32(e, k), w[i]))
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = tmp
+        }
+
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        off += 64
+    }
+
+    let out = Vec.with_capacity<u8>(20)
+    let words: Vec<u32> = [h0, h1, h2, h3, h4]
+    for idx in 0..5 {
+        let word = words[idx]
+        out.push(((word >> 24) & 0xff).to_u8())
+        out.push(((word >> 16) & 0xff).to_u8())
+        out.push(((word >> 8) & 0xff).to_u8())
+        out.push((word & 0xff).to_u8())
+    }
+    out
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let out = std.bytes.Bytes.with_capacity(((data.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while (i < data.len()) {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1 < data.len()
+        let has2 = i + 2 < data.len()
+        let b1: u32 = if (has1) { data[i + 1].to_u32() } else { 0 }
+        let b2: u32 = if (has2) { data[i + 2].to_u32() } else { 0 }
+        let n = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(alpha[((n >> 18) & 63).to_u64()])
+        out.push_byte(alpha[((n >> 12) & 63).to_u64()])
+        if (has1) {
+            out.push_byte(alpha[((n >> 6) & 63).to_u64()])
+        } else {
+            out.push_byte(61)
+        }
+        if (has2) {
+            out.push_byte(alpha[(n & 63).to_u64()])
+        } else {
+            out.push_byte(61)
+        }
+        i += 3
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "base64-encoding-error"
+    }
+}
+
+pub fn ws_accept_key_blood(key: str) -> str {
+    let combined = "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let digest = sha1(std.bytes.of_str(combined))
+    base64_encode(digest.view_of())
+}

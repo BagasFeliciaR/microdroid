@@ -1,0 +1,1022 @@
+// HTTP + WebSocket screen server for Microdroid (Blood host: zero-copy + poll(2) + Open APK + Keyboard bar + Audio)
+
+pub struct WsFrame {
+    pub opcode: u8
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+pub fn sanitize_upload_name(name: str) -> str {
+    let base = name
+    let slash = base.replace("\\", "/")
+    let parts = slash.split("/")
+    let last = if (parts.len() > 0) { parts[parts.len() - 1].clone() } else { "" }
+    let out = std.bytes.Bytes.with_capacity(last.len())
+    for i in 0..last.len() {
+        let b = last.byte(i)
+        if (b < 32 || b == 58 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124) {
+            out.push_byte(95)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let clean = (out.to_str() catch {
+        std.Malformed { .. } => last.clone()
+    }).trim()
+    let start: u64 = 0
+    while (start < clean.len() && clean.byte(start) == 46) {
+        start += 1
+    }
+    clean[start..clean.len()].clone()
+}
+
+pub fn is_apk_name(name: str) -> bool {
+    let lower = ascii_lower(name)
+    lower.ends_with(".apk") || lower.ends_with(".xapk") || lower.ends_with(".apks") || lower.ends_with(".apkm")
+}
+
+pub fn serve_html() -> str {
+    """
+    <!DOCTYPE html>
+    <html lang="en"><head><meta charset="utf-8"><title>Microdroid</title><meta name="viewport" content="width=device-width">
+    <style>
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;gap:12px;background:#0b2a6f;color:#fff;font:16px/1.5 system-ui,sans-serif}
+    #p{background:#0a0f1c;border-radius:42px;padding:14px 14px 8px;box-shadow:0 0 0 2px #27375f,0 30px 60px -20px #040d26}
+    canvas{display:block;height:min(calc(100vh - 180px),960px);object-fit:contain;border-radius:28px;touch-action:none;outline:0;background:#0b2a6f}
+    canvas.lie{height:auto;width:min(calc(100vw - 48px),calc((100vh - 180px) * var(--a)),1280px)}canvas:fullscreen{width:100vw;height:100vh;border-radius:0;background:#000}
+    #k{display:grid;grid-template-columns:repeat(5,1fr)}#k button{height:46px;border:0;border-radius:12px;background:none;color:#dbe7ff;font:inherit;cursor:pointer}#k button:hover{background:#182443}#k button.on{background:#213462;color:#fff}
+    #kbbar{display:none;gap:8px;padding:8px 4px 2px;align-items:center}#kbbar.open{display:flex}#t{flex:1;padding:8px 12px;border:1px solid #3a5aa8;border-radius:10px;background:#101b36;color:#fff;font:15px/1.2 system-ui,sans-serif;outline:0}#t:focus{border-color:#6ea0ff}#kbc{padding:8px 12px;border:0;border-radius:10px;background:#1e356d;color:#fff;font:inherit;cursor:pointer}
+    #s{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;color:#cfe0fb}#s select,#apk{padding:5px 10px;border:1px solid #3a5aa8;border-radius:8px;background:#12337d;color:#fff;font:inherit;cursor:pointer}#apk:hover{background:#1b46a6}#fp{display:none}
+    </style></head><body>
+    <div id="p"><canvas id="c" tabindex="0"></canvas><div id="k"><button data-k="4">Back</button><button data-k="3">Home</button><button id="kb">Keyboard</button><button id="r">Rotate</button><button id="w">Full screen</button></div><div id="kbbar"><input id="t" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type here... (Enter sends, Esc closes)" aria-label="Keyboard"><button id="kbc" type="button">Done</button></div></div>
+    <div id="s"><span id="m">Connecting</span><button id="apk" type="button">Open APK</button><input id="fp" type="file" accept=".apk,.xapk,.apks,.apkm,*/*"><select id="f" aria-label="Frames per second"><option value="0">Dynamic FPS</option><option value="30">30 FPS</option><option value="60">60 FPS</option><option value="90">90 FPS</option><option value="120">120 FPS</option></select></div>
+    <script>
+    const $ = i => document.getElementById(i), c = $('c'), g = c.getContext('2d', { alpha: false });
+    let ws, img, px, down = false, last = '', typing = false, half = false, more;
+    const say = m => ws && ws.readyState === 1 && ws.send(m);
+    let ac, heard = 0;
+    const listen = () => { if (!ac) { try { ac = new AudioContext({ sampleRate: 48000 }); say('sound'); } catch (e) {} } if (ac && ac.state === 'suspended') ac.resume(); };
+    const hear = d => {
+      if (!ac || ac.state !== 'running') return;
+      const n = d.length / 2, b = ac.createBuffer(2, n, 48000), l = b.getChannelData(0), r = b.getChannelData(1), t = ac.currentTime;
+      for (let i = 0; i < n; i++) { l[i] = d[2 * i] / 32768; r[i] = d[2 * i + 1] / 32768; }
+      if (heard < t + .01) heard = t + .08; else if (heard > t + .4) return;
+      const s = ac.createBufferSource(); s.buffer = b; s.connect(ac.destination); s.start(heard); heard += n / 48000;
+    };
+    const showKb = on => {
+      $('kbbar').classList.toggle('open', !!on);
+      $('kb').classList.toggle('on', !!on);
+      if (on) { $('t').value = last = ''; $('t').focus(); } else { $('t').blur(); c.focus(); }
+    };
+    const put = async f => {
+      if (!f || !ws || ws.readyState !== 1) return;
+      $('m').textContent = 'Copying ' + f.name + '...';
+      say('file ' + f.size + ' ' + f.name);
+      for (let o = 0; o < f.size; o += 32768) {
+        const b = await f.slice(o, o + 32768).arrayBuffer();
+        await new Promise(r => { more = r; say(b); });
+      }
+      say('done');
+    };
+    function open() {
+      ws = new WebSocket('ws://' + location.host + '/ws'); ws.binaryType = 'arraybuffer';
+      ws.onopen = () => { $('m').textContent = 'Connected'; if (ac) say('sound'); };
+      ws.onclose = () => { $('m').textContent = 'Disconnected, trying again'; setTimeout(open, 400); };
+      ws.onmessage = e => {
+        if (typeof e.data === 'string') {
+          if (e.data.startsWith('url http') && confirm('An app wants to open this page in the browser:\\n\\n' + e.data.slice(4, 304))) window.open(e.data.slice(4), '_blank', 'noopener');
+          const [k, ...r] = e.data.split(' '), v = r.join(' ');
+          if (k === 'mem') $('m').textContent = v;
+          else if (k === 'fps') $('f').value = v;
+          else if (k === 'language') location.reload();
+          else if (k === 'more') { const fn = more; more = null; fn && fn(); }
+          else if (k === 'pick') { $('m').textContent = 'Select an APK file...'; $('fp').click(); }
+          else if (k === 'typing') { typing = v === '1'; half = false; showKb(typing); }
+          else if (k === 'keyboard') { if (v === '1') showKb(true); else if (!typing) showKb(false); }
+          return;
+        }
+        if (e.data.byteLength >= 4 && !new Uint16Array(e.data, 0, 1)[0]) return hear(new Int16Array(e.data, 4));
+        const h = new Uint16Array(e.data, 0, 6), d = new Uint32Array(e.data, 12), [W, H, x, y, w, n] = h;
+        if (!W || !H) return;
+        if (c.width !== W || c.height !== H || !img) { c.width = W; c.height = H; c.style.aspectRatio = W + '/' + H; c.style.setProperty('--a', W / H); c.classList.toggle('lie', W > H); img = g.createImageData(W, H); px = new Uint32Array(img.data.buffer); }
+        let i = 0;
+        for (let r = y; r < y + n; r++) for (let q = r * W + x, z = q + w; q < z;) { const k = d[i++]; if (k & 0x80000000) { const m = k & 0xffff; px.set(d.subarray(i, i + m), q); i += m; q += m; } else { px.fill(d[i++], q, q + k); q += k; } }
+        g.putImageData(img, 0, 0, x, y, w, n);
+        say('ok');
+      };
+    }
+    document.ondragover = e => e.preventDefault();
+    document.ondrop = async e => { e.preventDefault(); for (const f of [...e.dataTransfer.files]) await put(f); };
+    $('apk').onclick = () => { listen(); $('fp').value = ''; $('fp').click(); };
+    $('fp').onchange = async e => { for (const f of [...e.target.files]) await put(f); };
+    const at = e => { const r = c.getBoundingClientRect(), k = Math.min(r.width / c.width, r.height / c.height); return Math.round((e.clientX - r.left - (r.width - k * c.width) / 2) / k) + ' ' + Math.round((e.clientY - r.top - (r.height - k * c.height) / 2) / k); };
+    c.onpointerdown = e => { if (e.button) return; listen(); down = true; c.setPointerCapture(e.pointerId); say('t 0 ' + at(e)); };
+    c.onpointermove = e => down && say('t 2 ' + at(e));
+    c.onpointerup = e => { if (down) { down = false; say('t 1 ' + at(e)); } };
+    c.oncontextmenu = e => { e.preventDefault(); key(4); };
+    c.addEventListener('wheel', e => { e.preventDefault(); const sc = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 400 : 1, dx = e.deltaX * sc, dy = e.deltaY * sc, far = d => -Math.max(-120, Math.min(120, d)) * 1.4; say('w ' + at(e) + ' ' + far(dx) + ' ' + far(dy) + ' ' + +(Math.abs(dy) + Math.abs(dx) >= 50)); }, { passive: false });
+    const key = (k, m) => { say('k 0 ' + k + ' ' + (m || 0)); say('k 1 ' + k + ' ' + (m || 0)); };
+    for (const b of document.querySelectorAll('[data-k]')) b.onclick = () => { listen(); key(+b.dataset.k); };
+    const K = { Backspace: 67, Enter: 66, Tab: 61, Escape: 4, ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Delete: 112, Home: 122, End: 123 };
+    const G = { Space: 62, ShiftLeft: 59, ShiftRight: 60, ControlLeft: 113, ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Enter: 66 };
+    const code = e => /^Key[A-Z]$/.test(e.code) ? e.code.charCodeAt(3) - 65 + 29 : /^Digit\\d$/.test(e.code) ? +e.code[5] + 7 : G[e.code];
+    const ku = e => { const k = code(e); if (!typing && k && e.target !== $('t')) { e.preventDefault(); say('k 1 ' + k + ' ' + (e.shiftKey ? 1 : 0)); } };
+    const kd = e => { if (e.key === 'F10') { e.preventDefault(); say('meter'); return; } if (e.key === 'Escape' && e.target === $('t')) { e.preventDefault(); showKb(false); return; } if (e.metaKey || e.altKey || e.isComposing || e.ctrlKey && e.code !== 'ControlLeft') return; const g = code(e); if (!typing && g && e.target !== $('t')) { e.preventDefault(); say('k 0 ' + g + ' ' + (e.shiftKey ? 1 : 0)); return; } if (K[e.key]) { e.preventDefault(); key(K[e.key], e.shiftKey ? 1 : 0); $('t').value = last = ''; } else if (e.key.length === 1 && e.target !== $('t')) { e.preventDefault(); say('x ' + e.key); } };
+    c.addEventListener('keydown', kd); c.addEventListener('keyup', ku); $('t').addEventListener('keydown', kd);
+    $('r').onclick = () => { listen(); say('turn'); c.focus(); };
+    $('w').onclick = () => { c.requestFullscreen(); c.focus(); };
+    $('t').addEventListener('compositionstart', () => { half = true; last = $('t').value; say('c '); });
+    $('t').addEventListener('compositionupdate', e => { if (half) say('c ' + e.data); });
+    $('t').addEventListener('compositionend', e => { if (!half) return; half = false; say((e.data ? 'x ' : 'c ') + e.data); $('t').value = last = ''; });
+    $('t').addEventListener('input', e => { if (half || e.isComposing) return; const v = $('t').value; let i = 0; while (i < v.length && v[i] === last[i]) i++; for (let k = last.length; k > i; k--) key(67); if (v.length > i) say('x ' + v.slice(i)); last = v; });
+    $('f').onchange = () => { say('fps ' + $('f').value); c.focus(); };
+    $('kb').onclick = () => { listen(); showKb(!$('kbbar').classList.contains('open')); };
+    $('kbc').onclick = () => showKb(false);
+    open();
+    </script></body></html>
+    """
+}
+
+pub fn ws_push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    let n = payload.len()
+    out.push_byte(0x80 | (opcode & 0x0f))
+    if (n < 126) {
+        out.push_byte(n.to_u8())
+    } else if (n < 65536) {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+}
+
+pub fn ws_decode_frame(buf: [u8]) -> Option<WsFrame> {
+    let blen = buf.len()
+    if (blen < 2) {
+        return .None
+    }
+    let opcode = buf[0] & 0x0f
+    let masked = (buf[1] & 0x80) != 0
+    let len7 = (buf[1] & 0x7f).to_u64()
+    let hdr: u64 = 2
+    let plen: u64 = len7
+    if (len7 == 126) {
+        if (blen < 4) {
+            return .None
+        }
+        plen = (buf[2].to_u64() << 8) | buf[3].to_u64()
+        hdr = 4
+    } else if (len7 == 127) {
+        if (blen < 10) {
+            return .None
+        }
+        plen = (buf[6].to_u64() << 24) | (buf[7].to_u64() << 16) | (buf[8].to_u64() << 8) | buf[9].to_u64()
+        hdr = 10
+    }
+    let mask_len: u64 = if (masked) { 4 } else { 0 }
+    let total = hdr + mask_len + plen
+    if (blen < total) {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(plen)
+    for i in 0..plen {
+        let b = buf[hdr + mask_len + i]
+        if (masked) {
+            out.push(b ^ buf[hdr + (i % 4)])
+        } else {
+            out.push(b)
+        }
+    }
+    .Some(WsFrame { opcode: opcode, payload: out, consumed: total })
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn extract_header(req: str, name_lower: str) -> str {
+    let lines = req.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch {
+            NotFound { .. } => continue
+        }
+        let k = ascii_lower(line[0..colon].trim())
+        if (k == name_lower) {
+            return line[colon + 1..line.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if (buf.len() < 4) {
+        return .None
+    }
+    for i in 0..(buf.len() - 3) {
+        if (buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn drain_prefix(mut v: Vec<u8>, n: u64) {
+    if (n == 0) {
+        return
+    }
+    if (n >= v.len()) {
+        v.clear()
+        return
+    }
+    let rest = v.slice(n, v.len())
+    v.clear()
+    for i in 0..rest.len() {
+        v.push(rest[i])
+    }
+}
+
+priv fn parse_i32_safe(s: str) -> i32 {
+    let v = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => return 0
+        std.Overflow { .. } => return 0
+    }
+    v.to_i32()
+}
+
+priv fn parse_u64_safe(s: str) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_f32_safe(s: str) -> f32 {
+    let v = std.num.parse_f64(s) catch {
+        std.Malformed { .. } => return 0.0
+    }
+    v.to_f32()
+}
+
+pub fn handle_ws_command(m: MachineHandle, cmd: str, mut busy: u32) needs { CoreFfi } {
+    if (cmd == "ok") {
+        if (busy > 0) {
+            busy -= 1
+        }
+        return
+    }
+    if (cmd == "sound") {
+        CoreFfi.machine_set_audio(m, 1)
+        return
+    }
+    if (cmd == "turn") {
+        CoreFfi.machine_turn(m)
+        return
+    }
+    if (cmd == "meter") {
+        CoreFfi.machine_meter(m)
+        return
+    }
+    if (cmd.starts_with("x ")) {
+        let txt = cmd[2..cmd.len()]
+        let _ = CoreFfi.machine_text(m, std.bytes.of_str(txt))
+        return
+    }
+    if (cmd.starts_with("c ")) {
+        let txt = cmd[2..cmd.len()]
+        let _ = CoreFfi.machine_compose(m, std.bytes.of_str(txt))
+        return
+    }
+    let parts = cmd.split(" ")
+    if (parts.len() == 0) {
+        return
+    }
+    let op = parts[0]
+    if (op == "fps" && parts.len() >= 2) {
+        let f = parse_i32_safe(parts[1])
+        if (f >= 0) {
+            CoreFfi.machine_fps(m, f.to_u32())
+        }
+    } else if (op == "t" && parts.len() >= 4) {
+        let a = parse_i32_safe(parts[1])
+        let x = parse_f32_safe(parts[2])
+        let y = parse_f32_safe(parts[3])
+        CoreFfi.machine_touch(m, a, x, y)
+    } else if (op == "w" && parts.len() >= 6) {
+        let x = parse_f32_safe(parts[1])
+        let y = parse_f32_safe(parts[2])
+        let dx = parse_f32_safe(parts[3])
+        let dy = parse_f32_safe(parts[4])
+        let notch: u8 = if (parse_i32_safe(parts[5]) != 0) { 1 } else { 0 }
+        CoreFfi.machine_wheel(m, x, y, dx, dy, notch)
+    } else if (op == "k" && parts.len() >= 4) {
+        let a = parse_i32_safe(parts[1])
+        let code = parse_i32_safe(parts[2])
+        let meta = parse_i32_safe(parts[3])
+        CoreFfi.machine_key(m, a, code, meta)
+    }
+}
+
+priv fn push_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn flush_out(fd: std.os.Fd, mut out: std.bytes.Bytes, mut out_pos: u64) -> bool needs { std.sys.Net } {
+    let total = out.len()
+    if (out_pos >= total) {
+        out.clear()
+        out_pos = 0
+        return true
+    }
+    while (out_pos < total) {
+        let n = std.sys.Net.send_from(fd, out, out_pos) catch {
+            std.sys.IoError { kind, .. } => {
+                if (kind == std.sys.IoKind.WouldBlock) {
+                    break
+                }
+                return false
+            }
+        }
+        if (n == 0) {
+            return false
+        }
+        out_pos += n
+    }
+    if (out_pos >= total) {
+        out.clear()
+        out_pos = 0
+    }
+    true
+}
+
+priv fn handle_http_conn(move conn: std.os.Fd, m: MachineHandle) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock, CoreFfi } {
+    let req_buf = Vec.new<u8>()
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: Option<u64> = .None
+    for _attempt in 0..40 {
+        tmp.clear()
+        let got = std.sys.Net.recv(conn, mut tmp) catch {
+            std.sys.IoError { kind, .. } => {
+                if (kind == std.sys.IoKind.WouldBlock) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                    continue
+                }
+                std.sys.Net.close_quiet(move conn)
+                return .None
+            }
+        }
+        if (got == 0) {
+            std.sys.Net.close_quiet(move conn)
+            return .None
+        }
+        push_bytes(mut req_buf, tmp.view_of())
+        hdr_end = find_header_end(req_buf.view_of())
+        if (hdr_end.is_some()) {
+            break
+        }
+        if (req_buf.len() > 16384) {
+            std.sys.Net.close_quiet(move conn)
+            return .None
+        }
+    }
+    let .Some(end) = hdr_end else {
+        std.sys.Net.close_quiet(move conn)
+        return .None
+    }
+    let req_str = std.text.from_utf8_slice(req_buf.view_of()[0..end]) catch {
+        std.Malformed { .. } => {
+            std.sys.Net.close_quiet(move conn)
+            return .None
+        }
+    }
+    if (req_str.starts_with("GET /ws ")) {
+        let ws_key = extract_header(req_str, "sec-websocket-key")
+        if (ws_key.is_empty()) {
+            std.sys.Net.close_quiet(move conn)
+            return .None
+        }
+        let accept = ws_accept_key_blood(ws_key)
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+        std.sys.Net.send(conn, std.bytes.of_str(resp)) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move conn)
+                return .None
+            }
+        }
+        CoreFfi.machine_expose(m)
+        return .Some(conn)
+    }
+    let body = if (req_str.starts_with("GET / ")) { serve_html() } else { "" }
+    let status = if (req_str.starts_with("GET / ")) { "200 OK" } else { "404 Not Found" }
+    let resp = "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n$body"
+    std.sys.Net.send(conn, std.bytes.of_str(resp)) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move conn)
+            return .None
+        }
+    }
+    std.sys.Net.close_quiet(move conn)
+    .None
+}
+
+priv fn close_opt(move f: Option<std.os.Fd>) needs { std.sys.Net } {
+    match f {
+        .Some(old) => std.sys.Net.close_quiet(move old)
+        .None => ()
+    }
+}
+
+priv fn abort_upload(move f: Option<std.sys.AtomicFile>) needs { std.sys.Fs } {
+    match f {
+        .Some(af) => std.sys.AtomicFile.abort(move af)
+        .None => ()
+    }
+}
+
+pub fn parse_ws_fds(s: str) -> (i32, i32, bool) {
+    if (s.is_empty()) {
+        return (-1, -1, false)
+    }
+    let parts = s.split(",")
+    if (parts.len() != 3) {
+        return (-1, -1, false)
+    }
+    let lfd = parse_i32_safe(parts[0])
+    let cfd = parse_i32_safe(parts[1])
+    let audio = parse_i32_safe(parts[2]) != 0
+    (lfd, cfd, audio)
+}
+
+priv fn exec_app(
+    m: MachineHandle,
+    cfg: MicrodroidConfig,
+    sys_dir: str,
+    fps: u32,
+    port: u16,
+    apk: str,
+    lfd: i32,
+    cfd: i32,
+    audio_on: bool
+) -> i32 needs { CoreFfi } {
+    let a: u8 = if (audio_on) { 1 } else { 0 }
+    CoreFfi.exec_self(
+        m,
+        std.bytes.of_str(sys_dir),
+        std.bytes.of_str(apk),
+        port,
+        cfg.w,
+        cfg.h,
+        cfg.dpi,
+        cfg.ram_mb,
+        cfg.budget_mb,
+        cfg.net,
+        fps,
+        lfd,
+        cfd,
+        a
+    )
+}
+
+pub fn get_data_dir() -> str needs { CoreFfi } {
+    let buf = Vec.filled<u8>(512, 0)
+    let len: u64 = 0
+    let _ = CoreFfi.data_dir(mut buf, mut len)
+    if (len == 0) {
+        return "/tmp/microdroid-blood-data"
+    }
+    std.text.from_utf8(buf.slice(0, len)) catch {
+        std.Malformed { .. } => "/tmp/microdroid-blood-data"
+    }
+}
+
+pub fn run_serve_loop(move m_in: MachineHandle, cfg: MicrodroidConfig, sys_dir: str, fps: u32, port: u16, ws_fds: str) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, CoreFfi } {
+    let (keep_lfd, keep_cfd, keep_audio) = parse_ws_fds(ws_fds)
+    let listener: std.os.Fd = if (keep_lfd >= 0) {
+        let adopted = std.os.from_raw(keep_lfd)
+        CoreFfi.fd_cloexec(keep_lfd)
+        let _ = std.sys.Net.set_nonblocking(adopted, true) catch {
+            std.sys.IoError { .. } => {
+                CoreFfi.machine_destroy(m_in)
+                std.sys.Net.close_quiet(move adopted)
+                std.sys.Stdio.eprintln("failed to set inherited listener non-blocking")
+                return 1
+            }
+        }
+        adopted
+    } else {
+        let addr = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), port)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None }
+        let l = std.sys.Net.listen(addr, opts) catch {
+            std.sys.IoError { .. } => {
+                CoreFfi.machine_destroy(m_in)
+                std.sys.Stdio.eprintln("failed to listen on 127.0.0.1:$port")
+                return 1
+            }
+        }
+        let _ = std.sys.Net.set_nonblocking(l, true) catch {
+            std.sys.IoError { .. } => {
+                CoreFfi.machine_destroy(m_in)
+                std.sys.Net.close_quiet(move l)
+                std.sys.Stdio.eprintln("failed to set listener non-blocking")
+                return 1
+            }
+        }
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("serving Microdroid at http://localhost:$port\n")) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+        }
+        l
+    }
+
+    let m = m_in
+    let data_dir = get_data_dir()
+    let client: Option<std.os.Fd> = .None
+    let inp = Vec.new<u8>()
+    let inp_pos: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(1_048_576)
+    let out_pos: u64 = 0
+    let audio_on = false
+    if (keep_lfd >= 0 && keep_cfd >= 0) {
+        let c_fd = std.os.from_raw(keep_cfd)
+        CoreFfi.fd_cloexec(keep_cfd)
+        let _ = std.sys.Net.set_nonblocking(c_fd, true) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warning: inherited client set_nonblocking failed")
+        }
+        let prev_c = std.mem.replace(mut client, .Some(c_fd))
+        close_opt(move prev_c)
+        audio_on = keep_audio
+        if (audio_on) {
+            CoreFfi.machine_set_audio(m, 1)
+        }
+        let rate = CoreFfi.machine_fps_rate(m)
+        ws_push_frame(mut out, 1, std.bytes.of_str("fps $rate"))
+        CoreFfi.machine_expose(m)
+    }
+    let tmp = std.bytes.Bytes.with_capacity(16384)
+    let frame_buf = Vec.filled<u8>(1_048_576, 0)
+    let frame_len: u64 = 0
+    let audio_buf = Vec.filled<u8>(16384, 0)
+    let audio_len: u64 = 0
+    let ev_buf = Vec.filled<u8>(1024, 0)
+    let ev_len: u64 = 0
+    let mem_buf = Vec.filled<u8>(128, 0)
+    let mem_len: u64 = 0
+    let busy: u32 = 0
+    let next_mem_ns: u64 = std.sys.Clock.now()
+
+    let upload_active = false
+    let upload_name = ""
+    let upload_dest = ""
+    let upload_is_apk = false
+    let upload_left: u64 = 0
+    let upload_file: Option<std.sys.AtomicFile> = .None
+
+    while (true) {
+        // Accept any pending HTTP / WebSocket connections
+        while (true) {
+            let conn = std.sys.Net.accept_nonblocking(listener) catch {
+                std.sys.IoError { .. } => break
+            }
+            let upgraded = handle_http_conn(move conn, m)
+            match upgraded {
+                .Some(new_fd) => {
+                    CoreFfi.fd_cloexec(new_fd.borrow().raw_fd())
+                    let prev = std.mem.replace(mut client, .Some(new_fd))
+                    close_opt(move prev)
+                    inp.clear()
+                    inp_pos = 0
+                    out.clear()
+                    out_pos = 0
+                    busy = 0
+                    let rate = CoreFfi.machine_fps_rate(m)
+                    ws_push_frame(mut out, 1, std.bytes.of_str("fps $rate"))
+                    CoreFfi.machine_expose(m)
+                }
+                .None => ()
+            }
+        }
+
+        // Read and dispatch WebSocket commands / binary upload chunks
+        let drop_client = false
+        if (client is .Some(fd)) {
+            while (true) {
+                tmp.clear()
+                let got = std.sys.Net.recv(fd, mut tmp) catch {
+                    std.sys.IoError { kind, .. } => {
+                        if (kind == std.sys.IoKind.WouldBlock) {
+                            break
+                        }
+                        drop_client = true
+                        break
+                    }
+                }
+                if (got == 0) {
+                    drop_client = true
+                    break
+                }
+                push_bytes(mut inp, tmp.view_of())
+            }
+            let has_move = false
+            let move_x: f32 = 0.0
+            let move_y: f32 = 0.0
+            let has_wheel = false
+            let wheel_x: f32 = 0.0
+            let wheel_y: f32 = 0.0
+            let wheel_dx: f32 = 0.0
+            let wheel_dy: f32 = 0.0
+            let wheel_notch: u8 = 0
+            while (!drop_client) {
+                if (inp_pos >= inp.len()) {
+                    if (inp.len() > 0) {
+                        inp.clear()
+                    }
+                    inp_pos = 0
+                    break
+                }
+                let .Some(fr) = ws_decode_frame(inp.view_of()[inp_pos..inp.len()]) else {
+                    if (inp_pos >= 8192) {
+                        drain_prefix(mut inp, inp_pos)
+                        inp_pos = 0
+                    }
+                    break
+                }
+                inp_pos += fr.consumed
+                if (inp_pos >= inp.len()) {
+                    inp.clear()
+                    inp_pos = 0
+                } else if (inp_pos >= 8192) {
+                    drain_prefix(mut inp, inp_pos)
+                    inp_pos = 0
+                }
+                if (fr.opcode == 8) {
+                    drop_client = true
+                    break
+                }
+                if (fr.opcode == 2) {
+                    if (upload_active && fr.payload.len() <= upload_left) {
+                        let cur_uf = std.mem.replace(mut upload_file, .None)
+                        match cur_uf {
+                            .Some(af) => {
+                                let write_ok = true
+                                std.sys.AtomicFile.write_all(af, fr.payload.view_of()) catch {
+                                    std.sys.IoError { .. } => {
+                                        write_ok = false
+                                    }
+                                }
+                                if (write_ok) {
+                                    upload_left -= fr.payload.len()
+                                    let prev_uf = std.mem.replace(mut upload_file, .Some(af))
+                                    abort_upload(move prev_uf)
+                                } else {
+                                    std.sys.AtomicFile.abort(move af)
+                                    upload_active = false
+                                    upload_left = 0
+                                    ws_push_frame(mut out, 1, std.bytes.of_str("mem Upload failed: write error"))
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    ws_push_frame(mut out, 1, std.bytes.of_str("more"))
+                    continue
+                }
+                if (fr.opcode == 1) {
+                    let cmd = std.text.from_utf8(fr.payload) catch {
+                        std.Malformed { .. } => continue
+                    }
+                    if (cmd.starts_with("t 2 ")) {
+                        let parts = cmd.split(" ")
+                        if (parts.len() >= 4) {
+                            move_x = parse_f32_safe(parts[2])
+                            move_y = parse_f32_safe(parts[3])
+                            has_move = true
+                            continue
+                        }
+                    }
+                    if (cmd.starts_with("w ")) {
+                        let parts = cmd.split(" ")
+                        if (parts.len() >= 6) {
+                            wheel_x = parse_f32_safe(parts[1])
+                            wheel_y = parse_f32_safe(parts[2])
+                            wheel_dx += parse_f32_safe(parts[3])
+                            wheel_dy += parse_f32_safe(parts[4])
+                            if (parse_i32_safe(parts[5]) != 0) {
+                                wheel_notch = 1
+                            }
+                            has_wheel = true
+                            continue
+                        }
+                    }
+                    if (has_move) {
+                        CoreFfi.machine_touch(m, 2, move_x, move_y)
+                        has_move = false
+                    }
+                    if (has_wheel) {
+                        CoreFfi.machine_wheel(m, wheel_x, wheel_y, wheel_dx, wheel_dy, wheel_notch)
+                        has_wheel = false
+                        wheel_dx = 0.0
+                        wheel_dy = 0.0
+                        wheel_notch = 0
+                    }
+                    if (cmd.starts_with("file ")) {
+                        let rest = cmd[5..cmd.len()]
+                        let sp = rest.find(" ") catch {
+                            NotFound { .. } => continue
+                        }
+                        let sz = parse_u64_safe(rest[0..sp])
+                        let raw_name = rest[sp + 1..rest.len()]
+                        let clean = sanitize_upload_name(raw_name)
+                        let old_uf = std.mem.replace(mut upload_file, .None)
+                        abort_upload(move old_uf)
+                        if (!clean.is_empty() && sz <= 2_147_483_648) {
+                            upload_is_apk = is_apk_name(clean)
+                            let dir = if (upload_is_apk) {
+                                "$data_dir/data/app"
+                            } else {
+                                "$data_dir/storage/emulated/0/Download"
+                            }
+                            let _ = std.sys.Fs.make_dir_all(dir) catch {
+                                std.sys.IoError { .. } => std.sys.Stdio.eprintln("mkdir failed: $dir")
+                            }
+                            let dest = "$dir/$clean"
+                            let created = std.sys.AtomicFile.create(dest, 420) catch {
+                                std.sys.IoError { .. } => {
+                                    upload_active = false
+                                    upload_left = 0
+                                    ws_push_frame(mut out, 1, std.bytes.of_str("mem Upload failed: cannot create file"))
+                                    continue
+                                }
+                            }
+                            let prev_uf = std.mem.replace(mut upload_file, .Some(created))
+                            abort_upload(move prev_uf)
+                            upload_active = true
+                            upload_name = clean
+                            upload_dest = dest
+                            upload_left = sz
+                        } else {
+                            upload_active = false
+                            upload_left = 0
+                            ws_push_frame(mut out, 1, std.bytes.of_str("mem Upload rejected: invalid name or >2GB"))
+                        }
+                        continue
+                    }
+                    if (cmd == "done") {
+                        if (upload_active && upload_left == 0) {
+                            let uf = std.mem.replace(mut upload_file, .None)
+                            let wrote_ok = false
+                            match uf {
+                                .Some(af) => {
+                                    wrote_ok = true
+                                    std.sys.AtomicFile.commit(move af) catch {
+                                        std.sys.IoError { .. } => {
+                                            wrote_ok = false
+                                            std.sys.Stdio.eprintln("upload commit failed: $upload_dest")
+                                        }
+                                    }
+                                }
+                                .None => ()
+                            }
+                            upload_active = false
+                            if (wrote_ok && upload_is_apk) {
+                                let rep = inspect_apk_file(upload_dest)
+                                if (!rep.compatible) {
+                                    let _ = std.sys.Fs.remove(upload_dest) catch {
+                                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("remove rejected apk failed: $upload_dest")
+                                    }
+                                    let msg = "Not installed: ${rep.reason}"
+                                    let _ = CoreFfi.machine_toast(m, std.bytes.of_str(msg), 6000)
+                                    ws_push_frame(mut out, 1, std.bytes.of_str("mem $msg"))
+                                    continue
+                                }
+                                let lfd = listener.borrow().raw_fd()
+                                let cfd: i32 = -1
+                                if (client is .Some(ref_fd)) {
+                                    let _ = flush_out(ref_fd, mut out, mut out_pos)
+                                    if (out_pos >= out.len()) {
+                                        cfd = ref_fd.borrow().raw_fd()
+                                    }
+                                }
+                                let _ = exec_app(m, cfg, sys_dir, fps, port, "/data/app/$upload_name", lfd, cfd, audio_on)
+                                abort_upload(move upload_file)
+                                close_opt(move client)
+                                std.sys.Net.close_quiet(move listener)
+                                return 1
+                            } else if (wrote_ok) {
+                                let _ = CoreFfi.machine_toast(m, std.bytes.of_str("Copied to Downloads: $upload_name"), 4000)
+                                ws_push_frame(mut out, 1, std.bytes.of_str("mem Copied to Downloads: $upload_name"))
+                            } else {
+                                ws_push_frame(mut out, 1, std.bytes.of_str("mem Upload failed: commit error"))
+                            }
+                        } else {
+                            let old_uf = std.mem.replace(mut upload_file, .None)
+                            abort_upload(move old_uf)
+                            upload_active = false
+                            upload_left = 0
+                        }
+                        continue
+                    }
+                    if (cmd == "sound") {
+                        audio_on = true
+                    }
+                    handle_ws_command(m, cmd, mut busy)
+                }
+            }
+            if (has_move) {
+                CoreFfi.machine_touch(m, 2, move_x, move_y)
+            }
+            if (has_wheel) {
+                CoreFfi.machine_wheel(m, wheel_x, wheel_y, wheel_dx, wheel_dy, wheel_notch)
+            }
+            if (!drop_client) {
+                if (!flush_out(fd, mut out, mut out_pos)) {
+                    drop_client = true
+                }
+            }
+        }
+        if (drop_client) {
+            let old_uf = std.mem.replace(mut upload_file, .None)
+            abort_upload(move old_uf)
+            upload_active = false
+            upload_left = 0
+            let prev = std.mem.replace(mut client, .None)
+            close_opt(move prev)
+            inp.clear()
+            inp_pos = 0
+            out.clear()
+            out_pos = 0
+            busy = 0
+            audio_on = false
+            CoreFfi.machine_set_audio(m, 0)
+        }
+
+        // Tell core whether browser is ready for a new frame (anti-backlog: one complete frame in flight)
+        let out_empty = out_pos >= out.len()
+        let is_ready: u8 = if (client.is_some() && busy == 0 && out_empty) { 1 } else { 0 }
+        CoreFfi.machine_set_ready(m, is_ready)
+
+        // Step Android VM in 8 ms slices (matches reference host)
+        let slice_ns: u64 = 8_000_000
+        let d = CoreFfi.machine_step(m, slice_ns)
+
+        // Drain core events (fps, typing, caret, keyboard, url, pick, home, open)
+        while (true) {
+            let ev_rc = CoreFfi.machine_poll_event(m, mut ev_buf, mut ev_len)
+            if (ev_rc == -2 && ev_len > ev_buf.len()) {
+                ev_buf = Vec.filled<u8>(ev_len, 0)
+                continue
+            }
+            if (ev_rc != 1 || ev_len == 0) {
+                break
+            }
+            let ev = std.text.from_utf8_slice(ev_buf.view_of()[0..ev_len]) catch {
+                std.Malformed { .. } => continue
+            }
+            if (ev == "home") {
+                let lfd = listener.borrow().raw_fd()
+                let cfd: i32 = -1
+                if (client is .Some(ref_fd)) {
+                    let _ = flush_out(ref_fd, mut out, mut out_pos)
+                    if (out_pos >= out.len()) {
+                        cfd = ref_fd.borrow().raw_fd()
+                    }
+                }
+                abort_upload(move upload_file)
+                let _ = exec_app(m, cfg, sys_dir, fps, port, "", lfd, cfd, audio_on)
+                close_opt(move client)
+                std.sys.Net.close_quiet(move listener)
+                return 1
+            } else if (ev.starts_with("open ")) {
+                let apk = ev[5..ev.len()]
+                let lfd = listener.borrow().raw_fd()
+                let cfd: i32 = -1
+                if (client is .Some(ref_fd)) {
+                    let _ = flush_out(ref_fd, mut out, mut out_pos)
+                    if (out_pos >= out.len()) {
+                        cfd = ref_fd.borrow().raw_fd()
+                    }
+                }
+                abort_upload(move upload_file)
+                let _ = exec_app(m, cfg, sys_dir, fps, port, apk, lfd, cfd, audio_on)
+                close_opt(move client)
+                std.sys.Net.close_quiet(move listener)
+                return 1
+            } else if (ev == "pick") {
+                let _ = CoreFfi.machine_toast(m, std.bytes.of_str("Select an APK file or drag & drop it here"), 4000)
+                if (client.is_some()) {
+                    ws_push_frame(mut out, 1, std.bytes.of_str("pick"))
+                }
+            } else if (client.is_some()) {
+                ws_push_frame(mut out, 1, std.bytes.of_str(ev))
+            }
+        }
+
+        // Periodic memory status (every 1s)
+        let now_ns = std.sys.Clock.now()
+        if (now_ns >= next_mem_ns) {
+            next_mem_ns = now_ns + 1_000_000_000
+            if (client.is_some()) {
+                let _ = CoreFfi.mem_status(mut mem_buf, mut mem_len)
+                if (mem_len > 0) {
+                    ws_push_frame(mut out, 1, mem_buf.view_of()[0..mem_len])
+                }
+            }
+        }
+
+        // Drain audio packets first and flush immediately (zero-copy view, no 'ok' ACK)
+        if (client is .Some(fd)) {
+            let pushed_audio = false
+            while (out.len() - out_pos < 1_048_576) {
+                let a_rc = CoreFfi.machine_poll_audio(m, mut audio_buf, mut audio_len)
+                if (a_rc == -2 && audio_len > audio_buf.len()) {
+                    audio_buf = Vec.filled<u8>(audio_len, 0)
+                    continue
+                }
+                if (a_rc != 1 || audio_len == 0) {
+                    break
+                }
+                ws_push_frame(mut out, 2, audio_buf.view_of()[0..audio_len])
+                pushed_audio = true
+            }
+            if (pushed_audio) {
+                if (!flush_out(fd, mut out, mut out_pos)) {
+                    let prev = std.mem.replace(mut client, .None)
+                    close_opt(move prev)
+                    inp.clear()
+                    inp_pos = 0
+                    out.clear()
+                    out_pos = 0
+                    busy = 0
+                    CoreFfi.machine_set_audio(m, 0)
+                }
+            }
+        }
+
+        // Drain all ready RLE framebuffer frames and flush immediately (zero-copy view)
+        if (client is .Some(fd)) {
+            while (true) {
+                let polled = CoreFfi.machine_poll_frame(m, mut frame_buf, mut frame_len)
+                if (polled == -2 && frame_len > frame_buf.len()) {
+                    frame_buf = Vec.filled<u8>(frame_len, 0)
+                    continue
+                }
+                if (polled != 1 || frame_len == 0) {
+                    break
+                }
+                ws_push_frame(mut out, 2, frame_buf.view_of()[0..frame_len])
+                busy += 1
+            }
+            if (!flush_out(fd, mut out, mut out_pos)) {
+                let prev = std.mem.replace(mut client, .None)
+                close_opt(move prev)
+                inp.clear()
+                inp_pos = 0
+                out.clear()
+                out_pos = 0
+                busy = 0
+                CoreFfi.machine_set_audio(m, 0)
+            }
+        }
+
+        // Event-driven wait via ppoll(2) — skip completely when core has immediate work
+        let wait_ns = CoreFfi.machine_rest(m, d)
+        let want_write: u8 = if (out_pos < out.len()) { 1 } else { 0 }
+        if (client.is_none() || wait_ns > 0 || want_write != 0) {
+            let lfd = listener.borrow().raw_fd()
+            let cfd: i32 = -1
+            if (client is .Some(ref_fd)) {
+                cfd = ref_fd.borrow().raw_fd()
+            }
+            let timeout_ns: u64 = if (client.is_none()) {
+                if (wait_ns > 16_000_000) {
+                    16_000_000
+                } else if (wait_ns < 8_000_000) {
+                    8_000_000
+                } else {
+                    wait_ns
+                }
+            } else {
+                if (wait_ns > 16_000_000) { 16_000_000 } else { wait_ns }
+            }
+            let _ = CoreFfi.poll_fds(lfd, cfd, want_write, timeout_ns)
+        }
+    }
+    abort_upload(move upload_file)
+    CoreFfi.machine_destroy(m)
+    close_opt(move client)
+    std.sys.Net.close_quiet(move listener)
+    0
+}

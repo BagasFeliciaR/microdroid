@@ -1,0 +1,14 @@
+[package]
+name = "microdroid-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+tinydroid-core = { path = "../core", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

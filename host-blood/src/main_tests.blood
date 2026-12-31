@@ -1,0 +1,505 @@
+// Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
+
+test "abi version is 10" {
+    provide { CoreFfi } {
+        assert(CoreFfi.abi_version() == 10)
+    }
+}
+
+test "ws_accept_key matches rfc6455" {
+    provide { CoreFfi } {
+        let out = Vec.filled<u8>(64, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.ws_accept_key(std.bytes.of_str("dGhlIHNhbXBsZSBub25jZQ=="), mut out, mut out_len)
+        assert(rc == 0)
+        let accept = decode_err(out, out_len)
+        assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    }
+}
+
+test "default config matches tinydroid-core" {
+    provide { CoreFfi } {
+        let cfg = CoreFfi.config_default()
+        assert(cfg.w == 720)
+        assert(cfg.h == 1280)
+        assert(cfg.dpi == 320)
+    }
+}
+
+test "vm create log destroy lifecycle" {
+    provide { CoreFfi } {
+        let .Some(vm) = CoreFfi.vm_create(.None) else {
+            assert(false)
+            return
+        }
+        let rc = CoreFfi.vm_log(
+            vm,
+            4,
+            std.bytes.of_str("test"),
+            std.bytes.of_str("lifecycle ok")
+        )
+        CoreFfi.vm_destroy(vm)
+        assert(rc == 0)
+    }
+}
+
+test "machine create missing sys reports error" {
+    provide { CoreFfi } {
+        let cfg = CoreFfi.config_default()
+        let err_buf = Vec.filled<u8>(256, 0)
+        let err_len: u64 = 0
+        let res = CoreFfi.machine_create(
+            cfg,
+            std.bytes.of_str("/nonexistent-microdroid-image"),
+            .None,
+            mut err_buf,
+            mut err_len
+        )
+        assert(res.is_none())
+        assert(err_len > 0)
+        let msg = decode_err(err_buf, err_len)
+        assert(msg.contains("system image directory not found"))
+    }
+}
+
+test "ws encode and decode round trip" {
+    let buf = std.bytes.Bytes.with_capacity(16)
+    ws_push_frame(mut buf, 1, std.bytes.of_str("ok"))
+    let encoded = std.bytes.Bytes.into_vec(move buf)
+    assert(encoded.len() == 4)
+    assert(encoded[0] == 0x81)
+    assert(encoded[1] == 2)
+    let .Some(fr) = ws_decode_frame(encoded.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(fr.opcode == 1)
+    assert(fr.consumed == 4)
+    assert(decode_err(fr.payload, fr.payload.len()) == "ok")
+}
+
+test "ws_push_frame appends directly" {
+    let out = std.bytes.Bytes.new()
+    ws_push_frame(mut out, 1, std.bytes.of_str("x "))
+    assert(out.len() == 4)
+    let v = std.bytes.Bytes.into_vec(move out)
+    assert(v[0] == 0x81)
+    assert(v[1] == 2)
+    assert(v[2] == 120)
+    assert(v[3] == 32)
+}
+
+test "ws decode masked client frame" {
+    let frame: Vec<u8> = [0x81, 0x82, 0x11, 0x22, 0x33, 0x44, 0x6f ^ 0x11, 0x6b ^ 0x22]
+    let .Some(fr) = ws_decode_frame(frame.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(fr.opcode == 1)
+    assert(fr.consumed == 8)
+    assert(decode_err(fr.payload, fr.payload.len()) == "ok")
+}
+
+test "extract_header is case insensitive" {
+    let req = "GET /ws HTTP/1.1\r\nHost: localhost:8080\r\nsec-websocket-key: abc123==\r\n"
+    assert(extract_header(req, "sec-websocket-key") == "abc123==")
+    assert(extract_header(req, "host") == "localhost:8080")
+    assert(extract_header(req, "missing").is_empty())
+}
+
+test "sanitize_upload_name strips traversal and unsafe chars" {
+    assert(sanitize_upload_name("../evil.apk") == "evil.apk")
+    assert(sanitize_upload_name("..my:app?.apk") == "my_app_.apk")
+    assert(sanitize_upload_name("sub/dir/test.txt") == "test.txt")
+}
+
+test "is_apk_name detects android packages" {
+    assert(is_apk_name("demo.apk"))
+    assert(is_apk_name("GAME.APK"))
+    assert(is_apk_name("bundle.xapk"))
+    assert(!is_apk_name("notes.txt"))
+}
+
+test "parse_ws_fds parses listener, client, audio" {
+    let (l1, c1, a1) = parse_ws_fds("5,7,1")
+    assert(l1 == 5 && c1 == 7 && a1)
+    let (l2, c2, a2) = parse_ws_fds("5,-1,0")
+    assert(l2 == 5 && c2 == -1 && !a2)
+    let (l3, c3, a3) = parse_ws_fds("")
+    assert(l3 == -1 && c3 == -1 && !a3)
+}
+
+test "parse_args defaults" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args: Vec<str> = []
+    let opts = parse_args(args, defaults) catch {
+        CliError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(opts.w == 720)
+    assert(opts.h == 1280)
+    assert(opts.dpi == 320)
+    assert(!opts.net)
+    assert(opts.sys_dir.is_empty())
+}
+
+test "parse_args full flags" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args: Vec<str> = ["--size", "1080x1920", "--dpi", "420", "--ram", "1024", "--budget", "80", "--net", "--fps", "60", "--serve", "8765", "--sys", "./image", "--app", "demo.apk"]
+    let opts = parse_args(args, defaults) catch {
+        CliError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(opts.w == 1080)
+    assert(opts.h == 1920)
+    assert(opts.dpi == 420)
+    assert(opts.ram_mb == 1024)
+    assert(opts.budget_mb == 80)
+    assert(opts.net)
+    assert(opts.fps == 60)
+    assert(opts.serve_port == 8765)
+    assert(opts.sys_dir == "./image")
+    assert(opts.apk_path == "demo.apk")
+}
+
+test "parse_args bare --serve uses default port" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args: Vec<str> = ["--serve", "--net"]
+    let opts = parse_args(args, defaults) catch {
+        CliError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(opts.serve_port == DEFAULT_SERVE_PORT)
+    assert(opts.net)
+}
+
+test "parse_args rejects invalid size" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args: Vec<str> = ["--size", "bad"]
+    let ok = try {
+        let _ = parse_args(args, defaults)?
+        true
+    } catch {
+        CliError { .. } => false
+    }
+    assert(!ok)
+}
+
+test "parse_args rejects unknown flag" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args: Vec<str> = ["--nope"]
+    let ok = try {
+        let _ = parse_args(args, defaults)?
+        true
+    } catch {
+        CliError { .. } => false
+    }
+    assert(!ok)
+}
+
+test "sha1_standard_vectors" {
+    let empty_d = sha1(std.bytes.of_str(""))
+    assert(empty_d.len() == 20)
+    assert(empty_d[0] == 0xda && empty_d[1] == 0x39 && empty_d[2] == 0xa3 && empty_d[19] == 0x09)
+    let abc_d = sha1(std.bytes.of_str("abc"))
+    assert(abc_d.len() == 20)
+    assert(abc_d[0] == 0xa9 && abc_d[1] == 0x99 && abc_d[2] == 0x3e && abc_d[19] == 0x9d)
+}
+
+test "base64_and_ws_accept_key_rfc6455" {
+    assert(base64_encode(std.bytes.of_str("")) == "")
+    assert(base64_encode(std.bytes.of_str("f")) == "Zg==")
+    assert(base64_encode(std.bytes.of_str("fo")) == "Zm8=")
+    assert(base64_encode(std.bytes.of_str("foo")) == "Zm9v")
+    assert(ws_accept_key_blood("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "cli_parses_inspect_flag" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args: Vec<str> = ["--inspect", "/tmp/demo.apk"]
+    let opts = parse_args(args, defaults) catch {
+        CliError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(opts.inspect_path == "/tmp/demo.apk")
+}
+
+priv fn push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+}
+
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push(((x >> 24) & 0xff).to_u8())
+}
+
+priv fn build_synthetic_zip(names: Vec<str>) -> Vec<u8> {
+    let cd = Vec.new<u8>()
+    for i in 0..names.len() {
+        let nb = std.bytes.of_str(names[i])
+        push_u32_le(mut cd, 0x02014b50)
+        push_u16_le(mut cd, 20)
+        push_u16_le(mut cd, 20)
+        push_u16_le(mut cd, 0)
+        push_u16_le(mut cd, 0)
+        push_u16_le(mut cd, 0)
+        push_u16_le(mut cd, 0)
+        push_u32_le(mut cd, 0)
+        push_u32_le(mut cd, 0)
+        push_u32_le(mut cd, 0)
+        push_u16_le(mut cd, nb.len().to_u16())
+        push_u16_le(mut cd, 0)
+        push_u16_le(mut cd, 0)
+        push_u16_le(mut cd, 0)
+        push_u16_le(mut cd, 0)
+        push_u32_le(mut cd, 0)
+        push_u32_le(mut cd, 0)
+        for j in 0..nb.len() {
+            cd.push(nb[j])
+        }
+    }
+    let cd_size = cd.len().to_u32()
+    push_u32_le(mut cd, 0x06054b50)
+    push_u16_le(mut cd, 0)
+    push_u16_le(mut cd, 0)
+    push_u16_le(mut cd, names.len().to_u16())
+    push_u16_le(mut cd, names.len().to_u16())
+    push_u32_le(mut cd, cd_size)
+    push_u32_le(mut cd, 0)
+    push_u16_le(mut cd, 0)
+    cd
+}
+
+test "inspect_apk_detects_arm64_and_rejects_32bit_only" {
+    provide { std.sys.Host } {
+        let p_arm64 = "/tmp/microdroid_test_arm64.apk"
+        let p_arm32 = "/tmp/microdroid_test_arm32.apk"
+        let z64 = build_synthetic_zip(["AndroidManifest.xml", "classes.dex", "lib/arm64-v8a/libapp.so"])
+        let z32 = build_synthetic_zip(["AndroidManifest.xml", "classes.dex", "lib/armeabi-v7a/libapp.so"])
+        std.sys.Fs.write(p_arm64, z64) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        std.sys.Fs.write(p_arm32, z32) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            }
+        }
+        let r64 = inspect_apk_file(p_arm64)
+        let r32 = inspect_apk_file(p_arm32)
+        let _ = std.sys.Fs.remove(p_arm64) catch { std.sys.IoError { .. } => assert(false) }
+        let _ = std.sys.Fs.remove(p_arm32) catch { std.sys.IoError { .. } => assert(false) }
+        assert(r64.compatible && r64.has_arm64 && r64.dex_count == 1)
+        assert(!r32.compatible && r32.has_armeabi && !r32.has_arm64)
+    }
+}
+
+test "set_data_dir_roundtrip" {
+    provide { CoreFfi } {
+        let custom = "/tmp/microdroid-blood-dd-test"
+        let rc = CoreFfi.set_data_dir(std.bytes.of_str(custom))
+        assert(rc == 0)
+        assert(get_data_dir() == custom)
+        let rc2 = CoreFfi.set_data_dir(std.bytes.of_str(""))
+        assert(rc2 == 0)
+        assert(get_data_dir() != custom)
+    }
+}
+
+test "cli_parses_window_and_headless_flags" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args1: Vec<str> = ["--window", "--sys", "./image"]
+    let o1 = parse_args(args1, defaults) catch {
+        CliError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(o1.window && !o1.headless)
+    let args2: Vec<str> = ["--headless", "--sys", "./image"]
+    let o2 = parse_args(args2, defaults) catch {
+        CliError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(o2.headless && !o2.window)
+}
+
+test "cli_parses_mcp_flag" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let args: Vec<str> = ["--mcp", "--sys", "./image"]
+    let o = parse_args(args, defaults) catch {
+        CliError { .. } => {
+            assert(false)
+            return
+        }
+    }
+    assert(o.mcp && o.sys_dir == "./image")
+}
+
+test "mcp_initialize_and_tools_list_and_notification" {
+    let .Some(init_resp) = mcp_handle_static_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") else {
+        assert(false)
+        return
+    }
+    assert(init_resp.contains("\"protocolVersion\":\"2024-11-05\""))
+    assert(init_resp.contains("\"name\":\"microdroid\""))
+
+    let .Some(tools_resp) = mcp_handle_static_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+        assert(false)
+        return
+    }
+    assert(tools_resp.contains("\"android_list_apps\""))
+    assert(tools_resp.contains("\"android_screenshot\""))
+    assert(tools_resp.contains("\"android_ui_tree\""))
+    assert(tools_resp.contains("\"android_tap\""))
+    assert(tools_resp.contains("\"android_ram_status\""))
+    assert(tools_resp.contains("\"android_trim_ram\""))
+    assert(tools_resp.contains("\"android_tap_text\""))
+    assert(tools_resp.contains("\"android_install_apk\""))
+    assert(tools_resp.contains("\"android_logcat\""))
+
+    let notif = mcp_handle_static_json("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert(notif.is_none())
+}
+
+test "mcp_find_ui_node_center_parses_bounds" {
+    let xml = "<hierarchy><node text=\"Files\" content-desc=\"\" resource-id=\"id:files\" bounds=\"[100,200][300,400]\" /><node text=\"\" content-desc=\"Settings\" resource-id=\"id:settings\" bounds=\"[400,200][600,400]\" /><node text=\"Settings\" content-desc=\"\" resource-id=\"id:settings2\" bounds=\"[400,500][600,700]\" /></hierarchy>"
+    let .Some(h1) = mcp_find_ui_node_center(xml, "files", 0) else {
+        assert(false)
+        return
+    }
+    assert(h1.x == 200 && h1.y == 300 && h1.label == "Files")
+
+    let .Some(h2) = mcp_find_ui_node_center(xml, "settings", 1) else {
+        assert(false)
+        return
+    }
+    assert(h2.x == 500 && h2.y == 600 && h2.label == "Settings")
+
+    assert(mcp_find_ui_node_center(xml, "nonexistent", 0).is_none())
+}
+
+test "mcp_summarize_ui_xml_compacts_nodes" {
+    let xml = "<hierarchy><node text=\"\" content-desc=\"\" resource-id=\"\" package=\"com.demo\" clickable=\"false\" scrollable=\"false\" bounds=\"[0,0][720,1280]\" /><node text=\"Play\" content-desc=\"\" resource-id=\"id:play\" package=\"com.demo\" clickable=\"true\" scrollable=\"false\" bounds=\"[100,200][300,400]\" /></hierarchy>"
+    let sum = mcp_summarize_ui_xml(xml)
+    assert(sum.contains("package: com.demo"))
+    assert(sum.contains("text=\"Play\""))
+    assert(sum.contains("center=(200,300)"))
+    assert(sum.contains("clickable=true"))
+    assert(!sum.contains("[0,0][720,1280]"))
+}
+
+test "cli_parses_daemon_and_ctl_flags" {
+    let defaults = MicrodroidConfig { w: 720, h: 1280, dpi: 320, ram_mb: 512, budget_mb: 50, net: 0 }
+    let d1 = parse_args(["--daemon", "--sys", "./image"], defaults) catch {
+        CliError { .. } => { assert(false); return }
+    }
+    assert(d1.daemon_port == DEFAULT_DAEMON_PORT && d1.daemon_fd == -1)
+
+    let d2 = parse_args(["--daemon", "9001", "--daemon-fd", "5", "--sys", "./image"], defaults) catch {
+        CliError { .. } => { assert(false); return }
+    }
+    assert(d2.daemon_port == 9001 && d2.daemon_fd == 5)
+
+    let c1 = parse_args(["ctl", "--port", "9001", "tap", "For You"], defaults) catch {
+        CliError { .. } => { assert(false); return }
+    }
+    assert(c1.ctl_mode && c1.ctl_port == 9001 && c1.ctl_args.len() == 2)
+    assert(c1.ctl_args[0] == "tap" && c1.ctl_args[1] == "For You")
+    assert(ctl_encode_request(c1.ctl_args) == "tap\tFor You\n")
+
+    let c2 = parse_args(["ctl", "ui", "--xml"], defaults) catch {
+        CliError { .. } => { assert(false); return }
+    }
+    assert(c2.ctl_mode && c2.ctl_port == DEFAULT_DAEMON_PORT && c2.ctl_args.len() == 2)
+    assert(c2.ctl_args[1] == "--xml")
+}
+
+priv fn push_len_prefixed(mut dst: Vec<u8>, payload: [u8]) {
+    let n = payload.len().to_u32()
+    push_u32_le(mut dst, n)
+    for i in 0..payload.len() {
+        dst.push(payload[i])
+    }
+}
+
+priv fn push_u64_le_t(mut dst: Vec<u8>, x: u64) {
+    push_u32_le(mut dst, (x & 0xffffffff).to_u32())
+    push_u32_le(mut dst, ((x >> 32) & 0xffffffff).to_u32())
+}
+
+test "certs_parse_sig_block_v2_and_v3" {
+    let fake_cert: Vec<u8> = [0x30, 0x03, 0x01, 0x02, 0x03]
+    let certs_list: Vec<u8> = []
+    push_len_prefixed(mut certs_list, fake_cert.view_of())
+
+    let signed_data: Vec<u8> = []
+    let empty_bytes: Vec<u8> = []
+    push_len_prefixed(mut signed_data, empty_bytes.view_of()) // empty digests
+    push_len_prefixed(mut signed_data, certs_list.view_of())
+
+    let signer: Vec<u8> = []
+    push_len_prefixed(mut signer, signed_data.view_of())
+
+    let signers_list: Vec<u8> = []
+    push_len_prefixed(mut signers_list, signer.view_of())
+
+    let v_payload: Vec<u8> = []
+    push_len_prefixed(mut v_payload, signers_list.view_of())
+
+    let block_v2: Vec<u8> = []
+    push_u64_le_t(mut block_v2, 4 + v_payload.len())
+    push_u32_le(mut block_v2, 0x7109871a) // scheme v2
+    for i in 0..v_payload.len() { block_v2.push(v_payload[i]) }
+
+    let .Some(res2) = certs_parse_sig_block(block_v2.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(res2.scheme == 2 && res2.certs.len() == 1 && res2.certs[0].len() == 5)
+    assert(res2.certs[0][0] == 0x30 && res2.certs[0][4] == 0x03)
+
+    // Add a scheme v3 pair — v3 must take precedence over v2.
+    push_u64_le_t(mut block_v2, 4 + v_payload.len())
+    push_u32_le(mut block_v2, 0xf05368c0) // scheme v3
+    for i in 0..v_payload.len() { block_v2.push(v_payload[i]) }
+
+    let .Some(res3) = certs_parse_sig_block(block_v2.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(res3.scheme == 3 && res3.certs.len() == 1)
+}
+
+test "certs_read_apk_uses_blood_hook_on_real_apk" {
+    provide { CoreFfi } {
+        let active = CoreFfi.register_blood_core()
+        assert(active == 1)
+        let scheme: u32 = 0
+        let count: u32 = 0
+        let first_len: u32 = 0
+        let rc = CoreFfi.certs_read_apk(
+            std.bytes.of_str("../image/system/app/home.apk"),
+            mut scheme,
+            mut count,
+            mut first_len
+        )
+        assert(rc == 0 && scheme >= 1 && count >= 1 && first_len > 100)
+    }
+}

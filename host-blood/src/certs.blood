@@ -1,0 +1,227 @@
+// Pure-Blood port of `core/src/certs.rs`:
+// APK Signature Scheme v2/v3 (`APK Sig Block 42`) and v1 PKCS #7 DER certificate parser.
+// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 6).
+
+pub struct SigBlockResult {
+    pub scheme: u32
+    pub certs: Vec<Vec<u8>>
+}
+
+priv fn certs_rd32_le(b: [u8], o: u64) -> u32 {
+    b[o].to_u32()
+        | (b[o + 1].to_u32() << 8)
+        | (b[o + 2].to_u32() << 16)
+        | (b[o + 3].to_u32() << 24)
+}
+
+priv fn certs_rd64_le(b: [u8], o: u64) -> u64 {
+    certs_rd32_le(b, o).to_u64() | (certs_rd32_le(b, o + 4).to_u64() << 32)
+}
+
+// Length-prefixed slice: returns (content_start, content_len, next_off).
+priv fn certs_part(b: [u8], off: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if (off + 4 > end) {
+        return .None
+    }
+    let n = certs_rd32_le(b, off).to_u64()
+    let start = off + 4
+    if (start + n > end) {
+        return .None
+    }
+    .Some((start, n, start + n))
+}
+
+// One DER element: returns (tag, val_start, val_len, elem_end, next_off).
+priv fn certs_der(b: [u8], off: u64, end: u64) -> Option<(u8, u64, u64, u64, u64)> {
+    if (off + 2 > end) {
+        return .None
+    }
+    let tag = b[off]
+    let l = b[off + 1].to_u64()
+    let h: u64 = 2
+    let n: u64 = l
+    if (l >= 128) {
+        let k = l & 127
+        if (k > 4 || off + 2 + k > end) {
+            return .None
+        }
+        h = 2 + k
+        n = 0
+        for i in 0..k {
+            n = (n << 8) | b[off + 2 + i].to_u64()
+        }
+    }
+    let val_start = off + h
+    if (val_start + n > end) {
+        return .None
+    }
+    let elem_end = val_start + n
+    .Some((tag, val_start, n, elem_end, elem_end))
+}
+
+priv fn certs_copy_range(b: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(b[start + i])
+    }
+    out
+}
+
+priv fn certs_parse_signers(b: [u8], start: u64, len: u64) -> Option<Vec<Vec<u8>>> {
+    let end = start + len
+    let .Some((l_start, l_len, _)) = certs_part(b, start, end) else {
+        return .None
+    }
+    let l_end = l_start + l_len
+    let pos = l_start
+    let out: Vec<Vec<u8>> = []
+    while (pos < l_end) {
+        let .Some((s_start, s_len, next_pos)) = certs_part(b, pos, l_end) else {
+            return .None
+        }
+        let s_end = s_start + s_len
+        let .Some((sd_start, sd_len, _)) = certs_part(b, s_start, s_end) else {
+            return .None
+        }
+        let sd_end = sd_start + sd_len
+        let .Some((_, _, after_digests)) = certs_part(b, sd_start, sd_end) else {
+            return .None
+        }
+        let .Some((cs_start, cs_len, _)) = certs_part(b, after_digests, sd_end) else {
+            return .None
+        }
+        let cs_end = cs_start + cs_len
+        let .Some((c0_start, c0_len, _)) = certs_part(b, cs_start, cs_end) else {
+            return .None
+        }
+        out.push(certs_copy_range(b, c0_start, c0_len))
+        pos = next_pos
+    }
+    .Some(out)
+}
+
+pub fn certs_parse_sig_block(block: [u8]) -> Option<SigBlockResult> {
+    let ids: Vec<u32> = []
+    let starts: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let pos: u64 = 0
+    let total = block.len()
+    while (total >= pos && total - pos > 12) {
+        let l = certs_rd64_le(block, pos)
+        if (l < 4 || l > total - pos - 8) {
+            break
+        }
+        let id = certs_rd32_le(block, pos + 8)
+        ids.push(id)
+        starts.push(pos + 12)
+        lens.push(l - 4)
+        pos += 8 + l
+    }
+    let want_ids: Vec<u32> = [0xf05368c0, 0x7109871a]
+    let want_schemes: Vec<u32> = [3, 2]
+    for w in 0..2 {
+        let target = want_ids[w]
+        let scheme = want_schemes[w]
+        for i in 0..ids.len() {
+            if (ids[i] == target) {
+                let parsed = certs_parse_signers(block, starts[i], lens[i])
+                if (parsed is .Some(certs)) {
+                    if (!certs.is_empty()) {
+                        return .Some(SigBlockResult { scheme: scheme, certs: certs })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn certs_parse_pkcs7(d: [u8]) -> Option<Vec<u8>> {
+    let end = d.len()
+    let .Some((_, c_start, c_len, _, _)) = certs_der(d, 0, end) else {
+        return .None
+    }
+    let c_end = c_start + c_len
+    let .Some((_, _, _, _, r_start)) = certs_der(d, c_start, c_end) else {
+        return .None
+    }
+    let .Some((_, r1_start, r1_len, _, _)) = certs_der(d, r_start, c_end) else {
+        return .None
+    }
+    let .Some((_, s_start, s_len, _, _)) = certs_der(d, r1_start, r1_start + r1_len) else {
+        return .None
+    }
+    let s_end = s_start + s_len
+    let pos = s_start
+    while (pos < s_end) {
+        let .Some((tag, v_start, v_len, _, next_pos)) = certs_der(d, pos, s_end) else {
+            return .None
+        }
+        if (tag == 0xa0) {
+            let .Some((_, _, _, cert_end, _)) = certs_der(d, v_start, v_start + v_len) else {
+                return .None
+            }
+            return .Some(certs_copy_range(d, v_start, cert_end - v_start))
+        }
+        pos = next_pos
+    }
+    .None
+}
+
+@export("microdroid_blood_certs_sig_block")
+pub fn microdroid_blood_certs_sig_block(
+    block: [u8],
+    mut scheme_out: u32,
+    mut out: [u8],
+    mut out_len: u64
+) -> i32 {
+    let .Some(res) = certs_parse_sig_block(block) else {
+        scheme_out = 0
+        out_len = 0
+        return -1
+    }
+    let total: u64 = 0
+    for i in 0..res.certs.len() {
+        total += 4 + res.certs[i].len()
+    }
+    scheme_out = res.scheme
+    out_len = total
+    if (total > out.len()) {
+        return -2
+    }
+    let pos: u64 = 0
+    for i in 0..res.certs.len() {
+        let c = res.certs[i]
+        let n = c.len().to_u32()
+        out[pos] = (n & 0xff).to_u8()
+        out[pos + 1] = ((n >> 8) & 0xff).to_u8()
+        out[pos + 2] = ((n >> 16) & 0xff).to_u8()
+        out[pos + 3] = ((n >> 24) & 0xff).to_u8()
+        pos += 4
+        for j in 0..c.len() {
+            out[pos + j] = c[j]
+        }
+        pos += c.len()
+    }
+    0
+}
+
+@export("microdroid_blood_certs_pkcs7")
+pub fn microdroid_blood_certs_pkcs7(
+    d: [u8],
+    mut out: [u8],
+    mut out_len: u64
+) -> i32 {
+    let .Some(cert) = certs_parse_pkcs7(d) else {
+        out_len = 0
+        return -1
+    }
+    out_len = cert.len()
+    if (cert.len() > out.len()) {
+        return -2
+    }
+    for i in 0..cert.len() {
+        out[i] = cert[i]
+    }
+    0
+}

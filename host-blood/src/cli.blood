@@ -1,0 +1,250 @@
+// CLI argument parser for host-blood
+
+pub const DEFAULT_SERVE_PORT: u16 = 8765
+pub const DEFAULT_DAEMON_PORT: u16 = 8766
+
+pub struct CliError {
+    pub message: str
+}
+
+pub struct CliOptions {
+    pub show_help: bool
+    pub show_version: bool
+    pub window: bool
+    pub headless: bool
+    pub mcp: bool
+    pub w: i32
+    pub h: i32
+    pub dpi: i32
+    pub ram_mb: u32
+    pub budget_mb: u32
+    pub net: bool
+    pub fps: u32
+    pub serve_port: u16
+    pub daemon_port: u16
+    pub daemon_fd: i32
+    pub ctl_mode: bool
+    pub ctl_port: u16
+    pub ctl_args: Vec<str>
+    pub sys_dir: str
+    pub data_dir: str
+    pub apk_path: str
+    pub inspect_path: str
+    pub ws_fds: str
+}
+
+pub fn CliOptions.to_config(opts: CliOptions) -> MicrodroidConfig {
+    MicrodroidConfig {
+        w: opts.w
+        h: opts.h
+        dpi: opts.dpi
+        ram_mb: opts.ram_mb
+        budget_mb: opts.budget_mb
+        net: if (opts.net) { 1 } else { 0 }
+    }
+}
+
+pub fn help_text() -> str {
+    """
+    usage: microdroid [options] [apk]
+
+    Options:
+      --help, -h       show this help
+      --version, -v    show version and ABI level
+      --size WxH       screen size (default 720x1280)
+      --dpi N          screen density (default 320)
+      --ram N          RAM in MB (default 512)
+      --budget N       memory budget in MB (default 50)
+      --net            enable network flag
+      --fps N          target frame rate
+      --serve [PORT]   HTTP/WebSocket screen server (default 8765)
+      --daemon [PORT]  headless CLI control daemon (default 8766)
+      --window         open native Linux window (default when --sys without --serve)
+      --headless       boot one step and exit (no window/server)
+      --mcp            run stdio MCP server for AI agents (headless)
+      --sys DIR        Android 11 system image directory
+      --data DIR       data storage directory
+      --app FILE       APK path to open
+      --inspect FILE   inspect APK/XAPK/APKM compatibility without booting
+
+    Daemon control client:
+      microdroid ctl [--port PORT] <command> [args...]
+    """
+}
+
+priv fn need_value(args: Vec<str>, idx: u64, flag: str) -> str fails { CliError } {
+    if (idx >= args.len()) {
+        fail CliError { message: "missing value for $flag" }
+    }
+    args[idx].clone()
+}
+
+priv fn parse_u64_opt(val: str, flag: str) -> u64 fails { CliError } {
+    std.num.parse_u64(val) catch {
+        std.Malformed { .. } => fail CliError { message: "invalid integer for $flag: $val" }
+        std.Overflow { .. } => fail CliError { message: "integer overflow for $flag: $val" }
+    }
+}
+
+priv fn parse_size(val: str) -> (i32, i32) fails { CliError } {
+    let parts = val.split("x")
+    if (parts.len() != 2) {
+        fail CliError { message: "invalid --size format (expected WxH): $val" }
+    }
+    let w = parse_u64_opt(parts[0], "--size")?
+    let h = parse_u64_opt(parts[1], "--size")?
+    if (w == 0 || h == 0) {
+        fail CliError { message: "--size dimensions must be > 0: $val" }
+    }
+    (w.to_i32(), h.to_i32())
+}
+
+pub fn parse_args(args: Vec<str>, defaults: MicrodroidConfig) -> CliOptions fails { CliError } {
+    let opts = CliOptions {
+        show_help: false
+        show_version: false
+        window: false
+        headless: false
+        mcp: false
+        w: defaults.w
+        h: defaults.h
+        dpi: defaults.dpi
+        ram_mb: defaults.ram_mb
+        budget_mb: defaults.budget_mb
+        net: defaults.net != 0
+        fps: 0
+        serve_port: 0
+        daemon_port: 0
+        daemon_fd: -1
+        ctl_mode: false
+        ctl_port: DEFAULT_DAEMON_PORT
+        ctl_args: []
+        sys_dir: ""
+        data_dir: ""
+        apk_path: ""
+        inspect_path: ""
+        ws_fds: ""
+    }
+
+    if (args.len() > 0 && args[0] == "ctl") {
+        opts.ctl_mode = true
+        let ci: u64 = 1
+        while (ci < args.len()) {
+            let carg = args[ci]
+            if (carg == "--port" || carg == "-p") {
+                let val = need_value(args, ci + 1, carg)?
+                let port = parse_u64_opt(val, carg)?
+                if (port == 0 || port > 65535) {
+                    fail CliError { message: "port out of range for $carg: $val" }
+                }
+                opts.ctl_port = port.to_u16()
+                ci += 2
+            } else {
+                opts.ctl_args.push(carg.clone())
+                ci += 1
+            }
+        }
+        return opts
+    }
+
+    let i: u64 = 0
+    while (i < args.len()) {
+        let arg = args[i]
+        if (arg == "--help" || arg == "-h") {
+            opts.show_help = true
+            i += 1
+        } else if (arg == "--version" || arg == "-v") {
+            opts.show_version = true
+            i += 1
+        } else if (arg == "--net") {
+            opts.net = true
+            i += 1
+        } else if (arg == "--window") {
+            opts.window = true
+            i += 1
+        } else if (arg == "--headless") {
+            opts.headless = true
+            i += 1
+        } else if (arg == "--mcp") {
+            opts.mcp = true
+            i += 1
+        } else if (arg == "--size") {
+            let val = need_value(args, i + 1, arg)?
+            let (w, h) = parse_size(val)?
+            opts.w = w
+            opts.h = h
+            i += 2
+        } else if (arg == "--dpi") {
+            let val = need_value(args, i + 1, arg)?
+            opts.dpi = parse_u64_opt(val, arg)?.to_i32()
+            i += 2
+        } else if (arg == "--ram") {
+            let val = need_value(args, i + 1, arg)?
+            opts.ram_mb = parse_u64_opt(val, arg)?.to_u32()
+            i += 2
+        } else if (arg == "--budget") {
+            let val = need_value(args, i + 1, arg)?
+            opts.budget_mb = parse_u64_opt(val, arg)?.to_u32()
+            i += 2
+        } else if (arg == "--fps") {
+            let val = need_value(args, i + 1, arg)?
+            opts.fps = parse_u64_opt(val, arg)?.to_u32()
+            i += 2
+        } else if (arg == "--serve") {
+            if (i + 1 < args.len() && !args[i + 1].starts_with("-")) {
+                let val = args[i + 1].clone()
+                let port = parse_u64_opt(val, arg)?
+                if (port == 0 || port > 65535) {
+                    fail CliError { message: "port out of range for --serve: $val" }
+                }
+                opts.serve_port = port.to_u16()
+                i += 2
+            } else {
+                opts.serve_port = DEFAULT_SERVE_PORT
+                i += 1
+            }
+        } else if (arg == "--daemon") {
+            if (i + 1 < args.len() && !args[i + 1].starts_with("-")) {
+                let val = args[i + 1].clone()
+                let port = parse_u64_opt(val, arg)?
+                if (port == 0 || port > 65535) {
+                    fail CliError { message: "port out of range for --daemon: $val" }
+                }
+                opts.daemon_port = port.to_u16()
+                i += 2
+            } else {
+                opts.daemon_port = DEFAULT_DAEMON_PORT
+                i += 1
+            }
+        } else if (arg == "--daemon-fd") {
+            let val = need_value(args, i + 1, arg)?
+            let parsed = std.num.parse_i64(val) catch {
+                std.Malformed { .. } => fail CliError { message: "invalid integer for --daemon-fd: $val" }
+                std.Overflow { .. } => fail CliError { message: "integer overflow for --daemon-fd: $val" }
+            }
+            opts.daemon_fd = parsed.to_i32()
+            i += 2
+        } else if (arg == "--sys") {
+            opts.sys_dir = need_value(args, i + 1, arg)?
+            i += 2
+        } else if (arg == "--data") {
+            opts.data_dir = need_value(args, i + 1, arg)?
+            i += 2
+        } else if (arg == "--app") {
+            opts.apk_path = need_value(args, i + 1, arg)?
+            i += 2
+        } else if (arg == "--inspect") {
+            opts.inspect_path = need_value(args, i + 1, arg)?
+            i += 2
+        } else if (arg == "--ws-fds") {
+            opts.ws_fds = need_value(args, i + 1, arg)?
+            i += 2
+        } else if (arg.starts_with("-")) {
+            fail CliError { message: "unknown option: $arg" }
+        } else {
+            opts.apk_path = arg.clone()
+            i += 1
+        }
+    }
+    opts
+}

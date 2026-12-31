@@ -1,0 +1,586 @@
+// Pure-Blood headless CLI control daemon (`--daemon [PORT]`) and one-shot client (`microdroid ctl`).
+// Reuses `mcp.blood` helpers so humans, bash scripts, and agents share the exact same automation core.
+
+pub fn ctl_help_text() -> str {
+    """
+    usage: microdroid ctl [--port PORT] <command> [args...]
+
+    Commands:
+      apps                           list built-in apps and installed packages/APKs
+      open <pkg|component|apk>       open an app (preserves daemon socket across exec)
+      ui [--xml]                     dump UI tree (compact with centers by default)
+      tap <x> <y>                    tap pixel coordinates
+      tap <text> [index]             find UI node matching text/desc/id and tap center
+      swipe <x1> <y1> <x2> <y2> [ms] swipe gesture (default 300 ms)
+      key <keycode>                  send Android keyevent (3=HOME, 4=BACK, 66=ENTER)
+      text <words...>                type UTF-8 text into focused input
+      home                           press HOME button
+      back                           press BACK button
+      install <path> [--no-launch]   check arm64-v8a ABI, install APK, and optionally open
+      shot [file.png]                save PNG screenshot (default microdroid.png)
+      logcat [lines]                 print last N log lines (default 50, max 500)
+      ram                            show live RSS/PSS/Private_Dirty memory usage
+      trim                           aggressively trim & compact RAM pages
+      wait [ms]                      step VM forward (default 500, max 5000 ms)
+      stop                           shut down the running daemon cleanly
+    """
+}
+
+pub fn ctl_encode_request(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if (i > 0) {
+            out.push("\t")
+        }
+        out.push(args[i])
+    }
+    out.push("\n")
+    out
+}
+
+priv fn daemon_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    std.sys.Net.send(fd, data) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn daemon_read_line(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let tmp = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        tmp.clear()
+        let n = std.sys.Net.recv(fd, mut tmp) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if (n == 0) {
+            break
+        }
+        let tv = tmp.view_of()
+        for i in 0..n {
+            let b = tv[i]
+            if (b == 10) {
+                let s = buf.to_str() catch {
+                    std.Malformed { .. } => return .None
+                }
+                return .Some(s)
+            } else if (b != 13) {
+                buf.push_byte(b)
+            }
+        }
+        if (buf.len() > 65536) {
+            return .None
+        }
+    }
+    if (buf.is_empty()) {
+        return .None
+    }
+    let s = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn daemon_reply_text(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let msg = if (text.ends_with("\n")) {
+        "OK text\n$text"
+    } else {
+        "OK text\n$text\n"
+    }
+    let _ = daemon_send_all(fd, std.bytes.of_str(msg))
+}
+
+priv fn daemon_reply_err(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let msg = if (text.ends_with("\n")) {
+        "ERR\n$text"
+    } else {
+        "ERR\n$text\n"
+    }
+    let _ = daemon_send_all(fd, std.bytes.of_str(msg))
+}
+
+priv fn daemon_dump_ui(m: MachineHandle) -> (i32, str) needs { CoreFfi } {
+    let cmd = "uiautomator\u{1}dump\u{1}--compressed\u{1}/proc/self/fd/1"
+    let out = Vec.filled<u8>(131072, 0)
+    let out_len: u64 = 0
+    let rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(cmd), 10000, mut out, mut out_len)
+    let raw = decode_err(out, out_len)
+    if (rc != 0 && raw.contains("already registered")) {
+        mcp_step_ms(m, 600)
+        let out2 = Vec.filled<u8>(131072, 0)
+        let out_len2: u64 = 0
+        let rc2 = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(cmd), 10000, mut out2, mut out_len2)
+        return (rc2, decode_err(out2, out_len2))
+    }
+    (rc, raw)
+}
+
+priv fn daemon_parse_f64(s: str) -> Option<f64> {
+    let v = std.num.parse_f64(s) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn daemon_parse_i64(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s) catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn daemon_dispatch(
+    m: MachineHandle,
+    conn: std.os.Fd,
+    parts: Vec<str>
+) -> (Option<str>, bool) needs { CoreFfi, std.sys.Net, std.sys.Fs } {
+    if (parts.is_empty() || parts[0].trim().is_empty()) {
+        daemon_reply_err(conn, "empty command (try: microdroid ctl help)")
+        return (.None, false)
+    }
+    let cmd = parts[0].trim()
+    if (cmd == "help") {
+        daemon_reply_text(conn, ctl_help_text())
+        return (.None, false)
+    }
+    if (cmd == "stop") {
+        daemon_reply_text(conn, "daemon stopping")
+        return (.None, true)
+    }
+    if (cmd == "apps") {
+        let out = Vec.filled<u8>(65536, 0)
+        let out_len: u64 = 0
+        let _ = CoreFfi.machine_adb_cmd(m, std.bytes.of_str("pm\u{1}list\u{1}packages\u{1}-f"), 4000, mut out, mut out_len)
+        let pm_text = decode_err(out, out_len).trim()
+        let res = "Built-in system apps:\n"
+        res.push("  Home     -> id.tinydroid.home/.Home\n")
+        res.push("  Files    -> id.tinydroid.home/.Files\n")
+        res.push("  Settings -> id.tinydroid.home/.Settings\n")
+        res.push("\nInstalled packages:\n")
+        if (pm_text.is_empty()) {
+            res.push("  (none reported yet)\n")
+        } else {
+            res.push("$pm_text\n")
+        }
+        daemon_reply_text(conn, res)
+        return (.None, false)
+    }
+    if (cmd == "open") {
+        if (parts.len() < 2 || parts[1].is_empty()) {
+            daemon_reply_err(conn, "usage: open <pkg|component|apk>")
+            return (.None, false)
+        }
+        let target = parts[1]
+        if (target.starts_with("/") || is_apk_name(target)) {
+            daemon_reply_text(conn, "opening $target")
+            return (.Some(target.clone()), false)
+        }
+        let adb_cmd = if (target.contains("/")) {
+            "am\u{1}start\u{1}-n\u{1}$target"
+        } else {
+            "monkey\u{1}-p\u{1}$target\u{1}1"
+        }
+        let out = Vec.filled<u8>(65536, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(adb_cmd), 4000, mut out, mut out_len)
+        mcp_step_ms(m, 150)
+        let rel = mcp_poll_relaunch(m)
+        if (rc == 0) {
+            daemon_reply_text(conn, decode_err(out, out_len))
+        } else {
+            daemon_reply_err(conn, decode_err(out, out_len))
+        }
+        return (rel, false)
+    }
+    if (cmd == "ui") {
+        let want_xml = parts.len() > 1 && parts[1] == "--xml"
+        let (rc, raw) = daemon_dump_ui(m)
+        if (rc != 0) {
+            daemon_reply_err(conn, raw)
+        } else if (want_xml) {
+            daemon_reply_text(conn, raw)
+        } else {
+            daemon_reply_text(conn, mcp_summarize_ui_xml(raw))
+        }
+        return (.None, false)
+    }
+    if (cmd == "tap") {
+        if (parts.len() < 2) {
+            daemon_reply_err(conn, "usage: tap <x> <y>  OR  tap <text> [index]")
+            return (.None, false)
+        }
+        let px_opt: Option<f64> = if (parts.len() >= 3) { daemon_parse_f64(parts[1]) } else { .None }
+        let py_opt: Option<f64> = if (parts.len() >= 3) { daemon_parse_f64(parts[2]) } else { .None }
+        if (px_opt is .Some(x) && py_opt is .Some(y)) {
+            CoreFfi.machine_touch(m, 0, x.to_f32(), y.to_f32())
+            mcp_step_ms(m, 60)
+            CoreFfi.machine_touch(m, 1, x.to_f32(), y.to_f32())
+            mcp_step_ms(m, 250)
+            let rel = mcp_poll_relaunch(m)
+            daemon_reply_text(conn, "tapped ($x, $y)")
+            return (rel, false)
+        }
+        let query = parts[1]
+        let idx: i64 = if (parts.len() >= 3) { daemon_parse_i64(parts[2], 0) } else { 0 }
+        let target_idx: u64 = if (idx < 0) { 0 } else { idx.to_u64() }
+        let (rc, xml) = daemon_dump_ui(m)
+        if (rc != 0) {
+            daemon_reply_err(conn, "ui dump failed: $xml")
+            return (.None, false)
+        }
+        let .Some(hit) = mcp_find_ui_node_center(xml, query, target_idx) else {
+            daemon_reply_err(conn, "no UI node matching '$query' (index=$target_idx)")
+            return (.None, false)
+        }
+        CoreFfi.machine_touch(m, 0, hit.x.to_f32(), hit.y.to_f32())
+        mcp_step_ms(m, 60)
+        CoreFfi.machine_touch(m, 1, hit.x.to_f32(), hit.y.to_f32())
+        mcp_step_ms(m, 250)
+        let rel = mcp_poll_relaunch(m)
+        daemon_reply_text(conn, "tapped '${hit.label}' at (${hit.x}, ${hit.y})")
+        return (rel, false)
+    }
+    if (cmd == "swipe") {
+        if (parts.len() < 5) {
+            daemon_reply_err(conn, "usage: swipe <x1> <y1> <x2> <y2> [ms]")
+            return (.None, false)
+        }
+        let .Some(x1) = daemon_parse_f64(parts[1]) else { daemon_reply_err(conn, "invalid x1"); return (.None, false) }
+        let .Some(y1) = daemon_parse_f64(parts[2]) else { daemon_reply_err(conn, "invalid y1"); return (.None, false) }
+        let .Some(x2) = daemon_parse_f64(parts[3]) else { daemon_reply_err(conn, "invalid x2"); return (.None, false) }
+        let .Some(y2) = daemon_parse_f64(parts[4]) else { daemon_reply_err(conn, "invalid y2"); return (.None, false) }
+        let dur: i64 = if (parts.len() >= 6) { daemon_parse_i64(parts[5], 300) } else { 300 }
+        let total_ms: u64 = if (dur < 40) { 40 } else if (dur > 3000) { 3000 } else { dur.to_u64() }
+        let steps: u64 = 8
+        let per_step = total_ms / steps
+        CoreFfi.machine_touch(m, 0, x1.to_f32(), y1.to_f32())
+        mcp_step_ms(m, per_step)
+        for i in 1..steps {
+            let t = i.to_f64() / steps.to_f64()
+            CoreFfi.machine_touch(m, 2, (x1 + (x2 - x1) * t).to_f32(), (y1 + (y2 - y1) * t).to_f32())
+            mcp_step_ms(m, per_step)
+        }
+        CoreFfi.machine_touch(m, 1, x2.to_f32(), y2.to_f32())
+        mcp_step_ms(m, 200)
+        let rel = mcp_poll_relaunch(m)
+        daemon_reply_text(conn, "swiped ($x1, $y1) -> ($x2, $y2) in ${total_ms}ms")
+        return (rel, false)
+    }
+    if (cmd == "key") {
+        if (parts.len() < 2) {
+            daemon_reply_err(conn, "usage: key <keycode>")
+            return (.None, false)
+        }
+        let code = daemon_parse_i64(parts[1], 0).to_i32()
+        CoreFfi.machine_key(m, 0, code, 0)
+        mcp_step_ms(m, 40)
+        CoreFfi.machine_key(m, 1, code, 0)
+        mcp_step_ms(m, 200)
+        let rel = mcp_poll_relaunch(m)
+        daemon_reply_text(conn, "key $code")
+        return (rel, false)
+    }
+    if (cmd == "home") {
+        CoreFfi.machine_key(m, 0, 3, 0)
+        mcp_step_ms(m, 40)
+        CoreFfi.machine_key(m, 1, 3, 0)
+        mcp_step_ms(m, 300)
+        let rel = mcp_poll_relaunch(m)
+        daemon_reply_text(conn, "home")
+        return (rel, false)
+    }
+    if (cmd == "back") {
+        CoreFfi.machine_key(m, 0, 4, 0)
+        mcp_step_ms(m, 40)
+        CoreFfi.machine_key(m, 1, 4, 0)
+        mcp_step_ms(m, 250)
+        let rel = mcp_poll_relaunch(m)
+        daemon_reply_text(conn, "back")
+        return (rel, false)
+    }
+    if (cmd == "text") {
+        if (parts.len() < 2) {
+            daemon_reply_err(conn, "usage: text <words...>")
+            return (.None, false)
+        }
+        let txt = ""
+        for i in 1..parts.len() {
+            if (i > 1) { txt.push(" ") }
+            txt.push(parts[i])
+        }
+        let _ = CoreFfi.machine_text(m, std.bytes.of_str(txt))
+        mcp_step_ms(m, 200)
+        daemon_reply_text(conn, "typed ${txt.len()} bytes")
+        return (.None, false)
+    }
+    if (cmd == "install") {
+        if (parts.len() < 2) {
+            daemon_reply_err(conn, "usage: install <path> [--no-launch]")
+            return (.None, false)
+        }
+        let path = parts[1]
+        let launch = !(parts.len() >= 3 && parts[2] == "--no-launch")
+        let rep = inspect_apk_file(path)
+        if (!rep.compatible) {
+            daemon_reply_err(conn, format_apk_report(path, rep))
+            return (.None, false)
+        }
+        let clean = sanitize_upload_name(mcp_basename(path))
+        if (!is_apk_name(clean)) {
+            daemon_reply_err(conn, "not an APK/XAPK/APKM file: $path")
+            return (.None, false)
+        }
+        let dd = get_data_dir()
+        let app_dir = "$dd/data/app"
+        std.sys.Fs.make_dir_all(app_dir) catch {
+            std.sys.IoError { .. } => { daemon_reply_err(conn, "make_dir_all failed: $app_dir"); return (.None, false) }
+        }
+        let data = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => { daemon_reply_err(conn, "read APK failed: $path"); return (.None, false) }
+        }
+        let dest = "$app_dir/$clean"
+        std.sys.Fs.write(dest, data) catch {
+            std.sys.IoError { .. } => { daemon_reply_err(conn, "write APK failed: $dest"); return (.None, false) }
+        }
+        let guest_path = "/data/app/$clean"
+        daemon_reply_text(conn, "installed $guest_path (launch=$launch)")
+        let rel: Option<str> = if (launch) { .Some(guest_path.clone()) } else { .None }
+        return (rel, false)
+    }
+    if (cmd == "shot") {
+        let cap: u64 = 2 * 1024 * 1024
+        let buf = Vec.filled<u8>(cap, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_screenshot_png(m, mut buf, mut out_len)
+        if (rc != 0 || out_len == 0) {
+            daemon_reply_err(conn, "screenshot failed (rc=$rc, len=$out_len)")
+            return (.None, false)
+        }
+        let _ = daemon_send_all(conn, std.bytes.of_str("OK png\n"))
+        let png = buf.slice(0, out_len)
+        let _ = daemon_send_all(conn, png.view_of())
+        return (.None, false)
+    }
+    if (cmd == "logcat") {
+        let n: i64 = if (parts.len() >= 2) { daemon_parse_i64(parts[1], 50) } else { 50 }
+        let count: u32 = if (n < 1) { 1 } else if (n > 500) { 500 } else { n.to_u32() }
+        let out = Vec.filled<u8>(65536, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_logcat(m, count, mut out, mut out_len)
+        if (rc == 0) {
+            daemon_reply_text(conn, decode_err(out, out_len))
+        } else {
+            daemon_reply_err(conn, decode_err(out, out_len))
+        }
+        return (.None, false)
+    }
+    if (cmd == "ram") {
+        daemon_reply_text(conn, mcp_read_ram_status())
+        return (.None, false)
+    }
+    if (cmd == "trim") {
+        let out = Vec.filled<u8>(256, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_trim_ram(m, mut out, mut out_len)
+        if (rc == 0) {
+            daemon_reply_text(conn, decode_err(out, out_len))
+        } else {
+            daemon_reply_err(conn, decode_err(out, out_len))
+        }
+        return (.None, false)
+    }
+    if (cmd == "wait") {
+        let ms: i64 = if (parts.len() >= 2) { daemon_parse_i64(parts[1], 500) } else { 500 }
+        let clamped: u64 = if (ms < 0) { 0 } else if (ms > 5000) { 5000 } else { ms.to_u64() }
+        mcp_step_ms(m, clamped)
+        let rel = mcp_poll_relaunch(m)
+        daemon_reply_text(conn, "waited ${clamped}ms")
+        return (rel, false)
+    }
+    daemon_reply_err(conn, "unknown command: $cmd (try: microdroid ctl help)")
+    (.None, false)
+}
+
+pub fn run_daemon_loop(
+    move m: MachineHandle,
+    cfg: MicrodroidConfig,
+    sys_dir: str,
+    fps: u32,
+    port: u16,
+    daemon_fd: i32
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, CoreFfi } {
+    let listener: std.os.Fd = if (daemon_fd >= 0) {
+        let adopted = std.os.from_raw(daemon_fd)
+        CoreFfi.fd_cloexec(daemon_fd)
+        let _ = std.sys.Net.set_nonblocking(adopted, true) catch {
+            std.sys.IoError { .. } => {
+                CoreFfi.machine_destroy(m)
+                std.sys.Net.close_quiet(move adopted)
+                std.sys.Stdio.eprintln("daemon: failed to set inherited listener non-blocking")
+                return 1
+            }
+        }
+        adopted
+    } else {
+        let addr = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), port)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None }
+        let l = std.sys.Net.listen(addr, opts) catch {
+            std.sys.IoError { .. } => {
+                CoreFfi.machine_destroy(m)
+                std.sys.Stdio.eprintln("daemon: failed to listen on 127.0.0.1:$port")
+                return 1
+            }
+        }
+        let _ = std.sys.Net.set_nonblocking(l, true) catch {
+            std.sys.IoError { .. } => {
+                CoreFfi.machine_destroy(m)
+                std.sys.Net.close_quiet(move l)
+                std.sys.Stdio.eprintln("daemon: failed to set listener non-blocking")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("microdroid daemon listening on 127.0.0.1:$port\n")) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+        }
+        l
+    }
+
+    CoreFfi.machine_set_ready(m, 1)
+    CoreFfi.machine_expose(m)
+    let warmup_ms: u64 = if (daemon_fd >= 0) { 2000 } else { 500 }
+    mcp_step_ms(m, warmup_ms)
+    let lfd = listener.borrow().raw_fd()
+
+    loop {
+        let _ = CoreFfi.poll_fds(lfd, -1, 0, 100_000_000)
+        let conn = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => continue
+        }
+        let _ = std.sys.Net.set_nonblocking(conn, false) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move conn)
+                continue
+            }
+        }
+        let req_opt = daemon_read_line(conn)
+        let (relaunch, stop_now): (Option<str>, bool) = if (req_opt is .Some(line)) {
+            let parts = line.split("\t")
+            daemon_dispatch(m, conn, parts)
+        } else {
+            (.None, false)
+        }
+        std.sys.Net.close_quiet(move conn)
+        if (stop_now) {
+            break
+        }
+        if (relaunch is .Some(apk)) {
+            let _ = CoreFfi.exec_daemon_self(
+                m,
+                std.bytes.of_str(sys_dir),
+                std.bytes.of_str(apk),
+                port,
+                cfg.w,
+                cfg.h,
+                cfg.dpi,
+                cfg.ram_mb,
+                cfg.budget_mb,
+                cfg.net,
+                fps,
+                lfd
+            )
+        }
+    }
+
+    std.sys.Net.close_quiet(move listener)
+    CoreFfi.machine_destroy(m)
+    0
+}
+
+pub fn run_ctl_client(port: u16, ctl_args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    if (ctl_args.is_empty() || ctl_args[0] == "help" || ctl_args[0] == "--help" || ctl_args[0] == "-h") {
+        std.sys.Stdio.write_out(std.bytes.of_str(ctl_help_text())) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+        }
+        return 0
+    }
+    let is_shot = ctl_args[0] == "shot"
+    let shot_path = if (is_shot && ctl_args.len() >= 2) {
+        ctl_args[1].clone()
+    } else {
+        "microdroid.png"
+    }
+    let addr = std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), port)
+    let conn = std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: microdroid daemon not running on 127.0.0.1:$port (start with: microdroid --sys ./image --daemon --net &)")
+            return 1
+        }
+    }
+    let req = ctl_encode_request(ctl_args)
+    let ok = daemon_send_all(conn, std.bytes.of_str(req))
+    if (!ok) {
+        std.sys.Net.close_quiet(move conn)
+        std.sys.Stdio.eprintln("error: failed to send command to daemon")
+        return 1
+    }
+
+    let resp = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        tmp.clear()
+        let n = std.sys.Net.recv(conn, mut tmp) catch {
+            std.sys.IoError { .. } => break
+        }
+        if (n == 0) {
+            break
+        }
+        resp.push_bytes(tmp.view_of()[0..n])
+    }
+    std.sys.Net.close_quiet(move conn)
+
+    let rv = resp.view_of()
+    let nl: u64 = 0
+    let found_nl = for i in 0..rv.len() {
+        if (rv[i] == 10) {
+            nl = i
+            break true
+        }
+    } else {
+        false
+    }
+    if (!found_nl) {
+        std.sys.Stdio.eprintln("error: malformed response from daemon")
+        return 1
+    }
+    let header = std.text.from_utf8_slice(rv[0..nl]) catch {
+        std.Malformed { .. } => "ERR"
+    }
+    let body = rv[(nl + 1)..rv.len()]
+    if (header == "OK png") {
+        let out_vec = Vec.with_capacity<u8>(body.len())
+        for i in 0..body.len() {
+            out_vec.push(body[i])
+        }
+        std.sys.Fs.write(shot_path, out_vec) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write screenshot to $shot_path")
+                return 1
+            }
+        }
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("saved $shot_path (${body.len()} bytes)\n")) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+        }
+        return 0
+    }
+    if (header == "OK text") {
+        let _ = std.sys.Stdio.write_out(body) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+        }
+        return 0
+    }
+    let err_msg = std.text.from_utf8_slice(body) catch {
+        std.Malformed { .. } => "daemon returned an error"
+    }
+    std.sys.Stdio.eprintln(err_msg.trim())
+    1
+}

@@ -1,0 +1,73 @@
+// C ABI bindings to `ffi/` (libmicrodroid_ffi.a, ABI v6)
+
+@repr(C) @derive(Copy)
+pub struct MicrodroidConfig {
+    pub w: i32
+    pub h: i32
+    pub dpi: i32
+    pub ram_mb: u32
+    pub budget_mb: u32
+    pub net: u8
+}
+
+@repr(C) @derive(Copy)
+pub struct MicrodroidSize {
+    pub w: i32
+    pub h: i32
+}
+
+@repr(transparent) @derive(Copy)
+pub struct VmHandle {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+pub struct MachineHandle {
+    priv raw: u64
+}
+
+pub extern service CoreFfi {
+    fn abi_version() -> u32 = "microdroid_abi_version"
+    fn register_blood_core() -> u8 = "microdroid_register_blood_core"
+    fn certs_read_apk(path: [u8], mut scheme: u32, mut count: u32, mut first_len: u32) -> i32 = "microdroid_certs_read_apk"
+    fn config_default() -> MicrodroidConfig = "microdroid_config_default"
+    fn ws_accept_key(key: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_ws_accept_key"
+    fn poll_fds(fd1: i32, fd2: i32, want_write: u8, timeout_ns: u64) -> i32 = "microdroid_poll_fds"
+    fn mem_status(mut buf: [u8], mut out_len: u64) -> i32 = "microdroid_mem_status"
+    fn data_dir(mut buf: [u8], mut out_len: u64) -> i32 = "microdroid_data_dir"
+    fn set_data_dir(dir: [u8]) -> i32 = "microdroid_set_data_dir"
+    fn machine_set_audio(m: MachineHandle, on: u8) -> () = "microdroid_machine_set_audio"
+    fn machine_poll_audio(m: MachineHandle, mut buf: [u8], mut out_len: u64) -> i32 = "microdroid_machine_poll_audio"
+    fn machine_toast(m: MachineHandle, msg: [u8], ms: i32) -> i32 = "microdroid_machine_toast"
+    fn fd_cloexec(fd: i32) -> () = "microdroid_fd_cloexec"
+    fn exec_self(m: MachineHandle, sys: [u8], apk: [u8], port: u16, w: i32, h: i32, dpi: i32, ram_mb: u32, budget_mb: u32, net: u8, fps: u32, lfd: i32, cfd: i32, audio_on: u8) -> i32 = "microdroid_exec_self"
+    fn vm_create(vtable: Option<std.ffi.Ptr<u8>>) -> Option<VmHandle> = "microdroid_vm_create"
+    fn vm_log(vm: VmHandle, prio: i32, tag: [u8], msg: [u8]) -> i32 = "microdroid_vm_log"
+    fn vm_destroy(vm: VmHandle) -> () = "microdroid_vm_destroy"
+    fn machine_create(cfg: MicrodroidConfig, sys: [u8], vtable: Option<std.ffi.Ptr<u8>>, mut err_buf: [u8], mut err_len: u64) -> Option<MachineHandle> = "microdroid_machine_create"
+    fn machine_open(m: MachineHandle, apk: [u8], mut err_buf: [u8], mut err_len: u64) -> i32 = "microdroid_machine_open"
+    fn machine_step(m: MachineHandle, ns: u64) -> u64 = "microdroid_machine_step"
+    fn machine_rest(m: MachineHandle, d: u64) -> u64 = "microdroid_machine_rest"
+    fn machine_size(m: MachineHandle) -> MicrodroidSize = "microdroid_machine_size"
+    fn machine_expose(m: MachineHandle) -> () = "microdroid_machine_expose"
+    fn machine_set_ready(m: MachineHandle, ready: u8) -> () = "microdroid_machine_set_ready"
+    fn machine_poll_frame(m: MachineHandle, mut buf: [u8], mut out_len: u64) -> i32 = "microdroid_machine_poll_frame"
+    fn machine_poll_event(m: MachineHandle, mut buf: [u8], mut out_len: u64) -> i32 = "microdroid_machine_poll_event"
+    fn machine_touch(m: MachineHandle, action: i32, x: f32, y: f32) -> () = "microdroid_machine_touch"
+    fn machine_wheel(m: MachineHandle, x: f32, y: f32, dx: f32, dy: f32, notch: u8) -> () = "microdroid_machine_wheel"
+    fn machine_key(m: MachineHandle, action: i32, code: i32, meta: i32) -> () = "microdroid_machine_key"
+    fn machine_text(m: MachineHandle, text: [u8]) -> i32 = "microdroid_machine_text"
+    fn machine_compose(m: MachineHandle, text: [u8]) -> i32 = "microdroid_machine_compose"
+    fn machine_meter(m: MachineHandle) -> () = "microdroid_machine_meter"
+    fn machine_fps_rate(m: MachineHandle) -> u32 = "microdroid_machine_fps_rate"
+    fn machine_turn(m: MachineHandle) -> () = "microdroid_machine_turn"
+    fn machine_fps(m: MachineHandle, fps: u32) -> () = "microdroid_machine_fps"
+    fn machine_run_window(m: MachineHandle, sys: [u8], w: i32, h: i32, dpi: i32, ram_mb: u32, budget_mb: u32, net: u8, fps: u32) -> i32 = "microdroid_machine_run_window"
+    fn machine_screenshot_png(m: MachineHandle, mut buf: [u8], mut out_len: u64) -> i32 = "microdroid_machine_screenshot_png"
+    fn machine_adb_cmd(m: MachineHandle, cmd: [u8], timeout_ms: u64, mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_machine_adb_cmd"
+    fn machine_trim_ram(m: MachineHandle, mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_machine_trim_ram"
+    fn machine_logcat(m: MachineHandle, max_lines: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_machine_logcat"
+    fn exec_mcp_self(m: MachineHandle, sys: [u8], apk: [u8], w: i32, h: i32, dpi: i32, ram_mb: u32, budget_mb: u32, net: u8, fps: u32) -> i32 = "microdroid_exec_mcp_self"
+    fn exec_daemon_self(m: MachineHandle, sys: [u8], apk: [u8], port: u16, w: i32, h: i32, dpi: i32, ram_mb: u32, budget_mb: u32, net: u8, fps: u32, lfd: i32) -> i32 = "microdroid_exec_daemon_self"
+    fn machine_destroy(m: MachineHandle) -> () = "microdroid_machine_destroy"
+}

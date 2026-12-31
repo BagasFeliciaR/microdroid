@@ -1,0 +1,708 @@
+// Pure-Blood MCP (Model Context Protocol) stdio JSON-RPC 2.0 server for microdroid.
+// Runs headless without SDL2/Wayland/Mesa so `cold.rs` compresses RAM to the minimum.
+// Seamlessly handles Event::Open / Event::Home via `exec_mcp_self` while inheriting stdio.
+
+pub struct UiHit {
+    pub x: i64
+    pub y: i64
+    pub label: str
+}
+
+priv struct McpOutcome {
+    pub reply: Option<str>
+    pub relaunch_apk: Option<str>
+}
+
+pub fn mcp_json_escape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let ch = b[i]
+        if (ch == 34) {
+            out.push_str("\\\"")
+        } else if (ch == 92) {
+            out.push_str("\\\\")
+        } else if (ch == 10) {
+            out.push_str("\\n")
+        } else if (ch == 13) {
+            out.push_str("\\r")
+        } else if (ch == 9) {
+            out.push_str("\\t")
+        } else if (ch < 32) {
+            let hb = std.bytes.of_str("0123456789abcdef")
+            out.push_str("\\u00")
+            out.push_byte(hb[((ch >> 4) & 0x0f).to_u64()])
+            out.push_byte(hb[(ch & 0x0f).to_u64()])
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s
+    }
+}
+
+priv fn mcp_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let ch = b[i]
+        if (ch >= 65 && ch <= 90) {
+            out.push_byte(ch + 32)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s
+    }
+}
+
+priv fn mcp_extract_xml_attr(chunk: str, attr: str) -> str {
+    let key = "$attr=\""
+    let pos = chunk.find(key) catch {
+        NotFound { .. } => return ""
+    }
+    let start = pos + key.len()
+    let rest = chunk[start..chunk.len()]
+    let end = rest.find("\"") catch {
+        NotFound { .. } => return ""
+    }
+    rest[0..end].clone()
+}
+
+priv fn mcp_parse_bounds_center(bounds: str) -> Option<(i64, i64)> {
+    // Format: [x1,y1][x2,y2]
+    let mid = bounds.find("][") catch {
+        NotFound { .. } => return .None
+    }
+    if (!bounds.starts_with("[") || !bounds.ends_with("]")) {
+        return .None
+    }
+    let left = bounds[1..mid].clone()
+    let right = bounds[(mid + 2)..(bounds.len() - 1)].clone()
+    let lp = left.split(",")
+    let rp = right.split(",")
+    if (lp.len() != 2 || rp.len() != 2) {
+        return .None
+    }
+    let x1 = std.num.parse_i64(lp[0]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let y1 = std.num.parse_i64(lp[1]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let x2 = std.num.parse_i64(rp[0]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let y2 = std.num.parse_i64(rp[1]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(((x1 + x2) / 2, (y1 + y2) / 2))
+}
+
+pub fn mcp_find_ui_node_center(xml: str, query: str, target_idx: u64) -> Option<UiHit> {
+    let q = mcp_ascii_lower(query.trim())
+    if (q.is_empty()) {
+        return .None
+    }
+    let chunks = xml.split("<node ")
+    let seen: u64 = 0
+    for i in 1..chunks.len() {
+        let ch = chunks[i]
+        let txt = mcp_extract_xml_attr(ch, "text")
+        let desc = mcp_extract_xml_attr(ch, "content-desc")
+        let rid = mcp_extract_xml_attr(ch, "resource-id")
+        let hit = mcp_ascii_lower(txt).contains(q)
+            || mcp_ascii_lower(desc).contains(q)
+            || mcp_ascii_lower(rid).contains(q)
+        if (hit) {
+            let bounds = mcp_extract_xml_attr(ch, "bounds")
+            let center = mcp_parse_bounds_center(bounds)
+            if (center is .Some((cx, cy))) {
+                if (seen == target_idx) {
+                    let label = if (!txt.is_empty()) { txt } else if (!desc.is_empty()) { desc } else { rid }
+                    return .Some(UiHit { x: cx, y: cy, label: label })
+                }
+                seen += 1
+            }
+        }
+    }
+    .None
+}
+
+pub fn mcp_summarize_ui_xml(xml: str) -> str {
+    let chunks = xml.split("<node ")
+    let out = ""
+    let pkg = ""
+    let idx: u64 = 0
+    for i in 1..chunks.len() {
+        let ch = chunks[i]
+        if (pkg.is_empty()) {
+            let p = mcp_extract_xml_attr(ch, "package")
+            if (!p.is_empty()) {
+                pkg = p
+            }
+        }
+        let txt = mcp_extract_xml_attr(ch, "text")
+        let desc = mcp_extract_xml_attr(ch, "content-desc")
+        let rid = mcp_extract_xml_attr(ch, "resource-id")
+        let clickable = mcp_extract_xml_attr(ch, "clickable")
+        let scrollable = mcp_extract_xml_attr(ch, "scrollable")
+        let keep = !txt.is_empty()
+            || !desc.is_empty()
+            || !rid.is_empty()
+            || clickable == "true"
+            || scrollable == "true"
+        if (keep) {
+            let bounds = mcp_extract_xml_attr(ch, "bounds")
+            let line = "[$idx]"
+            if (!txt.is_empty()) { line.push(" text=\"$txt\"") }
+            if (!desc.is_empty()) { line.push(" desc=\"$desc\"") }
+            if (!rid.is_empty()) { line.push(" id=\"$rid\"") }
+            let center = mcp_parse_bounds_center(bounds)
+            if (center is .Some((cx, cy))) {
+                line.push(" center=($cx,$cy)")
+            }
+            if (!bounds.is_empty()) { line.push(" bounds=$bounds") }
+            if (clickable == "true") { line.push(" clickable=true") }
+            if (scrollable == "true") { line.push(" scrollable=true") }
+            out.push("$line\n")
+            idx += 1
+        }
+    }
+    if (idx == 0) {
+        return xml.clone()
+    }
+    let header = if (pkg.is_empty()) { "" } else { "package: $pkg\n" }
+    "${header}${out}"
+}
+
+pub fn mcp_tools_list_json() -> str {
+    let s = "{\"tools\":["
+    s.push("{\"name\":\"android_list_apps\",\"description\":\"List built-in system apps (Home, Files, Settings) and all installed packages/APKs ready to launch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"android_screenshot\",\"description\":\"Capture the current Android screen as a base64 PNG image.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"android_ui_tree\",\"description\":\"Dump the current Android UI hierarchy. Defaults to compact interactive nodes with tap centers; pass format='xml' for raw XML.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compressed\":{\"type\":\"boolean\",\"description\":\"Use --compressed dump (default true)\"},\"format\":{\"type\":\"string\",\"description\":\"'compact' (default) or 'xml'\"}}}},")
+    s.push("{\"name\":\"android_tap\",\"description\":\"Tap the screen at pixel coordinates (x, y).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}},")
+    s.push("{\"name\":\"android_tap_text\",\"description\":\"Find a UI node matching text, content-desc, or resource-id and tap its center.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"index\":{\"type\":\"integer\"}},\"required\":[\"text\"]}},")
+    s.push("{\"name\":\"android_swipe\",\"description\":\"Swipe from (x1, y1) to (x2, y2).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"number\"},\"y1\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"},\"duration_ms\":{\"type\":\"integer\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]}},")
+    s.push("{\"name\":\"android_key\",\"description\":\"Send an Android keyevent by keycode (3=HOME, 4=BACK, 66=ENTER, 67=DEL).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"keycode\":{\"type\":\"integer\"}},\"required\":[\"keycode\"]}},")
+    s.push("{\"name\":\"android_text\",\"description\":\"Type UTF-8 text into the focused Android input field.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},")
+    s.push("{\"name\":\"android_home\",\"description\":\"Press the Android HOME button.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"android_back\",\"description\":\"Press the Android BACK button.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"android_open_app\",\"description\":\"Launch an Android app by apk, package, or component, or list installed packages when omitted.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"apk\":{\"type\":\"string\"},\"package\":{\"type\":\"string\"},\"component\":{\"type\":\"string\"}}}},")
+    s.push("{\"name\":\"android_install_apk\",\"description\":\"Validate arm64-v8a compatibility, install an APK into data/app, and optionally launch it.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"launch\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"android_inspect_apk\",\"description\":\"Inspect an APK/XAPK/APKM file for arm64-v8a compatibility without booting it.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"android_logcat\",\"description\":\"Return the last N lines of Microdroid/Android log output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"lines\":{\"type\":\"integer\"}}}},")
+    s.push("{\"name\":\"android_ram_status\",\"description\":\"Return live RSS, PSS, Private_Dirty, and file-cache RAM usage.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"android_trim_ram\",\"description\":\"Aggressively trim and compact unused RAM pages and report before/after KB.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"android_wait\",\"description\":\"Step the VM forward for ms milliseconds (default 500, max 5000).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ms\":{\"type\":\"integer\"}}}}")
+    s.push("]}")
+    s
+}
+
+priv fn mcp_text_result(text: str, is_error: bool) -> str {
+    let esc = mcp_json_escape(text)
+    let err_s = if (is_error) { "true" } else { "false" }
+    "{\"content\":[{\"type\":\"text\",\"text\":\"$esc\"}],\"isError\":$err_s}"
+}
+
+priv fn mcp_reply(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+priv fn mcp_error_reply(id_raw: str, code: i64, message: str) -> str {
+    let esc = mcp_json_escape(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":\"$esc\"}}"
+}
+
+priv fn mcp_extract_id_raw(root: std.json.Cursor) -> Option<str> {
+    let opt = root.opt_field("id") catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(id_cur) = opt else {
+        return .None
+    }
+    let raw = id_cur.raw() catch {
+        std.json.Bad { .. } => return .None
+    }
+    let s = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return .None
+    }
+    let trimmed = s.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+pub fn mcp_handle_static_json(line: str) -> Option<str> {
+    let root = std.json.Cursor.new(std.bytes.of_str(line))
+    let id_opt = mcp_extract_id_raw(root)
+    let method = root.opt_str("method") catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(m) = method else {
+        return .None
+    }
+    // Notifications have no `id` and MUST NOT receive a response.
+    let .Some(id_raw) = id_opt else {
+        return .None
+    }
+    if (m == "initialize") {
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"microdroid\",\"version\":\"0.9.2\"}}"
+        return .Some(mcp_reply(id_raw, res))
+    }
+    if (m == "ping") {
+        return .Some(mcp_reply(id_raw, "{}"))
+    }
+    if (m == "tools/list") {
+        return .Some(mcp_reply(id_raw, mcp_tools_list_json()))
+    }
+    .None
+}
+
+pub fn mcp_step_ms(m: MachineHandle, ms: u64) needs { CoreFfi } {
+    let clamped = if (ms > 5000) { 5000 } else { ms }
+    let remaining_ns: u64 = clamped * 1_000_000
+    while (remaining_ns > 0) {
+        let slice: u64 = if (remaining_ns > 8_000_000) { 8_000_000 } else { remaining_ns }
+        let wait_ns = CoreFfi.machine_step(m, slice)
+        let nap = CoreFfi.machine_rest(m, wait_ns)
+        if (nap > 0) {
+            let sleep_ns = if (nap > 8_000_000) { 8_000_000 } else { nap }
+            let _ = CoreFfi.poll_fds(-1, -1, 0, sleep_ns)
+            remaining_ns = if (remaining_ns > sleep_ns) { remaining_ns - sleep_ns } else { 0 }
+        } else {
+            remaining_ns = if (remaining_ns > slice) { remaining_ns - slice } else { 0 }
+        }
+    }
+}
+
+pub fn mcp_poll_relaunch(m: MachineHandle) -> Option<str> needs { CoreFfi } {
+    let ev_buf = Vec.filled<u8>(2048, 0)
+    let ev_len: u64 = 0
+    let target: Option<str> = .None
+    loop {
+        let rc = CoreFfi.machine_poll_event(m, mut ev_buf, mut ev_len)
+        if (rc != 1) {
+            break
+        }
+        let ev = decode_err(ev_buf, ev_len)
+        if (ev == "home") {
+            target = .Some("")
+        } else if (ev.starts_with("open ")) {
+            target = .Some(ev[5..ev.len()].clone())
+        }
+    }
+    target
+}
+
+priv fn mcp_read_smaps_rollup() -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if (text.is_empty()) {
+        return .None
+    }
+    .Some(text)
+}
+
+pub fn mcp_read_ram_status() -> str needs { CoreFfi, std.sys.Fs } {
+    let buf = Vec.filled<u8>(256, 0)
+    let out_len: u64 = 0
+    let _ = CoreFfi.mem_status(mut buf, mut out_len)
+    let status = decode_err(buf, out_len)
+    let .Some(rollup) = mcp_read_smaps_rollup() else {
+        return "mem_status: $status"
+    }
+    let rss = ""
+    let pss = ""
+    let pd = ""
+    let rf = ""
+    let lines = rollup.lines()
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if (l.starts_with("Rss:")) { rss = l.trim() }
+        else if (l.starts_with("Pss:")) { pss = l.trim() }
+        else if (l.starts_with("Private_Dirty:")) { pd = l.trim() }
+        else if (l.starts_with("RssFile:")) { rf = l.trim() }
+    }
+    "mem_status: $status\n$rss\n$pss\n$pd\n$rf"
+}
+
+priv fn mcp_arg_f64(args: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    args.f64_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+priv fn mcp_arg_i64(args: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    args.i64_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+priv fn mcp_arg_bool(args: std.json.Cursor, key: str, fallback: bool) -> bool {
+    args.bool_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+priv fn mcp_arg_str(args: std.json.Cursor, key: str, fallback: str) -> str {
+    args.str_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn mcp_basename(path: str) -> str {
+    let parts = path.split("/")
+    if (parts.is_empty()) {
+        return path.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn mcp_dispatch_tool(m: MachineHandle, name: str, args: std.json.Cursor) -> (str, Option<str>) needs { CoreFfi, std.sys.Fs } {
+    if (name == "android_list_apps") {
+        let out = Vec.filled<u8>(65536, 0)
+        let out_len: u64 = 0
+        let _ = CoreFfi.machine_adb_cmd(m, std.bytes.of_str("pm\u{1}list\u{1}packages\u{1}-f"), 4000, mut out, mut out_len)
+        let pm_text = decode_err(out, out_len).trim()
+        let res = "Built-in system apps:\n"
+        res.push("  Home     -> component: id.tinydroid.home/.Home\n")
+        res.push("  Files    -> component: id.tinydroid.home/.Files\n")
+        res.push("  Settings -> component: id.tinydroid.home/.Settings\n")
+        res.push("\nInstalled packages (pm list packages -f):\n")
+        if (pm_text.is_empty()) {
+            res.push("  (none reported yet)\n")
+        } else {
+            res.push("$pm_text\n")
+        }
+        res.push("\nUse android_open_app with package, component, or apk to launch any app.")
+        return (mcp_text_result(res, false), .None)
+    }
+    if (name == "android_screenshot") {
+        let cap: u64 = 2 * 1024 * 1024
+        let buf = Vec.filled<u8>(cap, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_screenshot_png(m, mut buf, mut out_len)
+        if (rc != 0 || out_len == 0) {
+            return (mcp_text_result("screenshot failed (rc=$rc, len=$out_len)", true), .None)
+        }
+        let png = buf.slice(0, out_len)
+        let b64 = base64_encode(png.view_of())
+        let sz = CoreFfi.machine_size(m)
+        let summary = "${sz.w}x${sz.h} PNG ($out_len bytes)"
+        return ("{\"content\":[{\"type\":\"image\",\"data\":\"$b64\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"$summary\"}],\"isError\":false}", .None)
+    }
+    if (name == "android_ui_tree") {
+        let compressed = mcp_arg_bool(args, "compressed", true)
+        let fmt = mcp_arg_str(args, "format", "compact")
+        let cmd = if (compressed) {
+            "uiautomator\u{1}dump\u{1}--compressed\u{1}/proc/self/fd/1"
+        } else {
+            "uiautomator\u{1}dump\u{1}/proc/self/fd/1"
+        }
+        let out = Vec.filled<u8>(131072, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(cmd), 10000, mut out, mut out_len)
+        let raw = decode_err(out, out_len)
+        if (rc != 0 && raw.contains("already registered")) {
+            mcp_step_ms(m, 600)
+            let out2 = Vec.filled<u8>(131072, 0)
+            let out_len2: u64 = 0
+            rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(cmd), 10000, mut out2, mut out_len2)
+            raw = decode_err(out2, out_len2)
+        }
+        let text = if (rc == 0 && fmt != "xml") {
+            mcp_summarize_ui_xml(raw)
+        } else {
+            raw
+        }
+        return (mcp_text_result(text, rc != 0), .None)
+    }
+    if (name == "android_tap") {
+        let x = mcp_arg_f64(args, "x", 0.0).to_f32()
+        let y = mcp_arg_f64(args, "y", 0.0).to_f32()
+        CoreFfi.machine_touch(m, 0, x, y)
+        mcp_step_ms(m, 60)
+        CoreFfi.machine_touch(m, 1, x, y)
+        mcp_step_ms(m, 250)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result("tapped ($x, $y)", false), rel)
+    }
+    if (name == "android_tap_text") {
+        let query = mcp_arg_str(args, "text", "")
+        let idx = mcp_arg_i64(args, "index", 0)
+        let target_idx: u64 = if (idx < 0) { 0 } else { idx.to_u64() }
+        let cmd = "uiautomator\u{1}dump\u{1}--compressed\u{1}/proc/self/fd/1"
+        let out = Vec.filled<u8>(131072, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(cmd), 10000, mut out, mut out_len)
+        let xml = decode_err(out, out_len)
+        if (rc != 0 && xml.contains("already registered")) {
+            mcp_step_ms(m, 600)
+            let out2 = Vec.filled<u8>(131072, 0)
+            let out_len2: u64 = 0
+            rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(cmd), 10000, mut out2, mut out_len2)
+            xml = decode_err(out2, out_len2)
+        }
+        if (rc != 0) {
+            return (mcp_text_result("ui dump failed: $xml", true), .None)
+        }
+        let .Some(hit) = mcp_find_ui_node_center(xml, query, target_idx) else {
+            return (mcp_text_result("no UI node matching '$query' (index=$target_idx)", true), .None)
+        }
+        CoreFfi.machine_touch(m, 0, hit.x.to_f32(), hit.y.to_f32())
+        mcp_step_ms(m, 60)
+        CoreFfi.machine_touch(m, 1, hit.x.to_f32(), hit.y.to_f32())
+        mcp_step_ms(m, 250)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result("tapped '${hit.label}' at (${hit.x}, ${hit.y})", false), rel)
+    }
+    if (name == "android_swipe") {
+        let x1 = mcp_arg_f64(args, "x1", 0.0)
+        let y1 = mcp_arg_f64(args, "y1", 0.0)
+        let x2 = mcp_arg_f64(args, "x2", 0.0)
+        let y2 = mcp_arg_f64(args, "y2", 0.0)
+        let dur = mcp_arg_i64(args, "duration_ms", 300)
+        let total_ms: u64 = if (dur < 40) { 40 } else if (dur > 3000) { 3000 } else { dur.to_u64() }
+        let steps: u64 = 8
+        let per_step = total_ms / steps
+        CoreFfi.machine_touch(m, 0, x1.to_f32(), y1.to_f32())
+        mcp_step_ms(m, per_step)
+        for i in 1..steps {
+            let t = i.to_f64() / steps.to_f64()
+            let cx = x1 + (x2 - x1) * t
+            let cy = y1 + (y2 - y1) * t
+            CoreFfi.machine_touch(m, 2, cx.to_f32(), cy.to_f32())
+            mcp_step_ms(m, per_step)
+        }
+        CoreFfi.machine_touch(m, 1, x2.to_f32(), y2.to_f32())
+        mcp_step_ms(m, 200)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result("swiped ($x1, $y1) -> ($x2, $y2) in ${total_ms}ms", false), rel)
+    }
+    if (name == "android_key") {
+        let code = mcp_arg_i64(args, "keycode", 0).to_i32()
+        CoreFfi.machine_key(m, 0, code, 0)
+        mcp_step_ms(m, 40)
+        CoreFfi.machine_key(m, 1, code, 0)
+        mcp_step_ms(m, 200)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result("key $code", false), rel)
+    }
+    if (name == "android_home") {
+        CoreFfi.machine_key(m, 0, 3, 0)
+        mcp_step_ms(m, 40)
+        CoreFfi.machine_key(m, 1, 3, 0)
+        mcp_step_ms(m, 300)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result("home", false), rel)
+    }
+    if (name == "android_back") {
+        CoreFfi.machine_key(m, 0, 4, 0)
+        mcp_step_ms(m, 40)
+        CoreFfi.machine_key(m, 1, 4, 0)
+        mcp_step_ms(m, 250)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result("back", false), rel)
+    }
+    if (name == "android_text") {
+        let txt = mcp_arg_str(args, "text", "")
+        let _ = CoreFfi.machine_text(m, std.bytes.of_str(txt))
+        mcp_step_ms(m, 200)
+        return (mcp_text_result("typed ${txt.len()} bytes", false), .None)
+    }
+    if (name == "android_open_app") {
+        let apk = mcp_arg_str(args, "apk", "")
+        if (!apk.is_empty()) {
+            return (mcp_text_result("opening $apk", false), .Some(apk))
+        }
+        let cmp = mcp_arg_str(args, "component", "")
+        let pkg = mcp_arg_str(args, "package", "")
+        let cmd = if (!cmp.is_empty()) {
+            "am\u{1}start\u{1}-n\u{1}$cmp"
+        } else if (!pkg.is_empty()) {
+            "monkey\u{1}-p\u{1}$pkg\u{1}1"
+        } else {
+            "pm\u{1}list\u{1}packages"
+        }
+        let out = Vec.filled<u8>(65536, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str(cmd), 4000, mut out, mut out_len)
+        mcp_step_ms(m, 150)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result(decode_err(out, out_len), rc != 0), rel)
+    }
+    if (name == "android_install_apk") {
+        let path = mcp_arg_str(args, "path", "")
+        let launch = mcp_arg_bool(args, "launch", true)
+        let rep = inspect_apk_file(path)
+        if (!rep.compatible) {
+            return (mcp_text_result(format_apk_report(path, rep), true), .None)
+        }
+        let clean = sanitize_upload_name(mcp_basename(path))
+        if (!is_apk_name(clean)) {
+            return (mcp_text_result("not an APK/XAPK/APKM file: $path", true), .None)
+        }
+        let dd = get_data_dir()
+        let app_dir = "$dd/data/app"
+        std.sys.Fs.make_dir_all(app_dir) catch {
+            std.sys.IoError { .. } => return (mcp_text_result("make_dir_all failed: $app_dir", true), .None)
+        }
+        let data = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => return (mcp_text_result("read APK failed: $path", true), .None)
+        }
+        let dest = "$app_dir/$clean"
+        std.sys.Fs.write(dest, data) catch {
+            std.sys.IoError { .. } => return (mcp_text_result("write APK failed: $dest", true), .None)
+        }
+        let guest_path = "/data/app/$clean"
+        let rel: Option<str> = if (launch) { .Some(guest_path.clone()) } else { .None }
+        return (mcp_text_result("installed $guest_path (launch=$launch)", false), rel)
+    }
+    if (name == "android_inspect_apk") {
+        let path = mcp_arg_str(args, "path", "")
+        let rep = inspect_apk_file(path)
+        return (mcp_text_result(format_apk_report(path, rep), !rep.compatible), .None)
+    }
+    if (name == "android_logcat") {
+        let n = mcp_arg_i64(args, "lines", 50)
+        let count: u32 = if (n < 1) { 1 } else if (n > 500) { 500 } else { n.to_u32() }
+        let out = Vec.filled<u8>(65536, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_logcat(m, count, mut out, mut out_len)
+        return (mcp_text_result(decode_err(out, out_len), rc != 0), .None)
+    }
+    if (name == "android_ram_status") {
+        return (mcp_text_result(mcp_read_ram_status(), false), .None)
+    }
+    if (name == "android_trim_ram") {
+        let out = Vec.filled<u8>(256, 0)
+        let out_len: u64 = 0
+        let rc = CoreFfi.machine_trim_ram(m, mut out, mut out_len)
+        return (mcp_text_result(decode_err(out, out_len), rc != 0), .None)
+    }
+    if (name == "android_wait") {
+        let ms = mcp_arg_i64(args, "ms", 500)
+        let clamped: u64 = if (ms < 0) { 0 } else if (ms > 5000) { 5000 } else { ms.to_u64() }
+        mcp_step_ms(m, clamped)
+        let rel = mcp_poll_relaunch(m)
+        return (mcp_text_result("waited ${clamped}ms", false), rel)
+    }
+    (mcp_text_result("unknown tool: $name", true), .None)
+}
+
+priv fn mcp_handle_line(m: MachineHandle, line: str) -> McpOutcome needs { CoreFfi, std.sys.Fs } {
+    if (line.trim().is_empty()) {
+        return McpOutcome { reply: .None, relaunch_apk: .None }
+    }
+    let static_resp = mcp_handle_static_json(line)
+    if (static_resp is .Some(resp)) {
+        return McpOutcome { reply: .Some(resp), relaunch_apk: .None }
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(line))
+    let .Some(id_raw) = mcp_extract_id_raw(root) else {
+        return McpOutcome { reply: .None, relaunch_apk: .None }
+    }
+    let method = root.opt_str("method") catch {
+        std.json.Bad { .. } => return McpOutcome { reply: .Some(mcp_error_reply(id_raw, -32700, "invalid json")), relaunch_apk: .None }
+    }
+    let .Some(mname) = method else {
+        return McpOutcome { reply: .Some(mcp_error_reply(id_raw, -32600, "missing method")), relaunch_apk: .None }
+    }
+    if (mname == "tools/call") {
+        let params_opt = root.opt_field("params") catch {
+            std.json.Bad { .. } => return McpOutcome { reply: .Some(mcp_error_reply(id_raw, -32602, "invalid params")), relaunch_apk: .None }
+        }
+        let .Some(params) = params_opt else {
+            return McpOutcome { reply: .Some(mcp_error_reply(id_raw, -32602, "missing params")), relaunch_apk: .None }
+        }
+        let tname = params.opt_str("name") catch {
+            std.json.Bad { .. } => return McpOutcome { reply: .Some(mcp_error_reply(id_raw, -32602, "invalid tool name")), relaunch_apk: .None }
+        }
+        let .Some(tool_name) = tname else {
+            return McpOutcome { reply: .Some(mcp_error_reply(id_raw, -32602, "missing tool name")), relaunch_apk: .None }
+        }
+        let args_opt = params.opt_field("arguments") catch {
+            std.json.Bad { .. } => .None
+        }
+        let args_cur = args_opt ?? std.json.Cursor.new(std.bytes.of_str("{}"))
+        let (res, rel) = mcp_dispatch_tool(m, tool_name, args_cur)
+        return McpOutcome { reply: .Some(mcp_reply(id_raw, res)), relaunch_apk: rel }
+    }
+    McpOutcome { reply: .Some(mcp_error_reply(id_raw, -32601, "method not found: $mname")), relaunch_apk: .None }
+}
+
+pub fn run_mcp_server(move m: MachineHandle, cfg: MicrodroidConfig, sys_dir: str, fps: u32) -> u8 needs { CoreFfi, std.sys.Stdio, std.sys.Fs } {
+    CoreFfi.machine_set_ready(m, 1)
+    CoreFfi.machine_expose(m)
+    // Warm up boot until home/app is ready (no cold::thaw() so RAM compression stays active).
+    mcp_step_ms(m, 1500)
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if (n == 0) {
+            break
+        }
+        let cv = chunk.view_of()
+        for i in 0..n {
+            let b = cv[i]
+            if (b == 10) {
+                let raw_opt: Option<str> = try {
+                    .Some(pending.to_str()?)
+                } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("mcp: invalid utf-8 line skipped")
+                        .None
+                    }
+                }
+                pending.clear()
+                let .Some(raw_line) = raw_opt else {
+                    continue
+                }
+                let line = raw_line.trim()
+                let outcome = mcp_handle_line(m, line)
+                let reply_opt = outcome.reply
+                if (reply_opt is .Some(resp)) {
+                    std.sys.Stdio.write_out(std.bytes.of_str("$resp\n")) catch {
+                        std.sys.IoError { .. } => {
+                            CoreFfi.machine_destroy(m)
+                            return 1
+                        }
+                    }
+                }
+                let rel_opt = outcome.relaunch_apk
+                if (rel_opt is .Some(apk)) {
+                    let _ = CoreFfi.exec_mcp_self(
+                        m,
+                        std.bytes.of_str(sys_dir),
+                        std.bytes.of_str(apk),
+                        cfg.w,
+                        cfg.h,
+                        cfg.dpi,
+                        cfg.ram_mb,
+                        cfg.budget_mb,
+                        cfg.net,
+                        fps
+                    )
+                }
+            } else if (b != 13) {
+                pending.push_byte(b)
+            }
+        }
+    }
+    CoreFfi.machine_destroy(m)
+    0
+}

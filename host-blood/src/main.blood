@@ -1,0 +1,143 @@
+// Blood host entrypoint for microdroid (Slice 3B: CLI + Machine + HTTP/WS server)
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$s\n")) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+priv fn decode_err(buf: Vec<u8>, len: u64) -> str {
+    if (len == 0) {
+        return "unknown error"
+    }
+    let slice = buf.slice(0, len)
+    std.text.from_utf8(slice) catch {
+        std.Malformed { .. } => "invalid utf-8 error message"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { CoreFfi } {
+            let defaults = CoreFfi.config_default()
+            let opts = parse_args(std.os.args(), defaults) catch {
+                CliError { message } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    return 2
+                }
+            }
+            let abi = CoreFfi.abi_version()
+            let _ = CoreFfi.register_blood_core()
+            if (opts.show_help) {
+                write_line(help_text())
+                return 0
+            }
+            if (opts.show_version) {
+                write_line("microdroid 0.10.0 (ABI v$abi)")
+                return 0
+            }
+            if (!opts.inspect_path.is_empty()) {
+                let rep = inspect_apk_file(opts.inspect_path)
+                write_line(format_apk_report(opts.inspect_path, rep))
+                return if (rep.compatible) { 0 } else { 1 }
+            }
+            if (opts.ctl_mode) {
+                return run_ctl_client(opts.ctl_port, opts.ctl_args)
+            }
+
+            if (!opts.data_dir.is_empty()) {
+                let _ = CoreFfi.set_data_dir(std.bytes.of_str(opts.data_dir))
+            }
+            let cfg = opts.to_config()
+            if (opts.ws_fds.is_empty() && opts.daemon_fd < 0) {
+                let dd = get_data_dir()
+                if (opts.mcp) {
+                    std.sys.Stdio.eprintln("microdroid 0.10.0 (ABI v$abi) --mcp data=$dd")
+                } else {
+                    write_line("microdroid 0.10.0 (ABI v$abi)")
+                    write_line("config: ${cfg.w}x${cfg.h}@${cfg.dpi}dpi, ram=${cfg.ram_mb}MB, budget=${cfg.budget_mb}MB, net=${opts.net}")
+                    write_line("data: $dd")
+                }
+            }
+
+            if (opts.sys_dir.is_empty()) {
+                let .Some(vm) = CoreFfi.vm_create(.None) else {
+                    std.sys.Stdio.eprintln("failed to create tinydroid-core VM")
+                    return 1
+                }
+                let rc = CoreFfi.vm_log(
+                    vm,
+                    4,
+                    std.bytes.of_str("host_blood"),
+                    std.bytes.of_str("Blood host connected to tinydroid-core (ABI v$abi)")
+                )
+                CoreFfi.vm_destroy(vm)
+                if (rc != 0) {
+                    std.sys.Stdio.eprintln("vm_log failed with code $rc")
+                    return 1
+                }
+                write_line("pass --sys <image_dir> [--serve PORT] [--app <file.apk>] to boot Android 11")
+                return 0
+            }
+
+            let err_buf = Vec.filled<u8>(512, 0)
+            let err_len: u64 = 0
+            let .Some(m) = CoreFfi.machine_create(
+                cfg,
+                std.bytes.of_str(opts.sys_dir),
+                .None,
+                mut err_buf,
+                mut err_len
+            ) else {
+                let msg = decode_err(err_buf, err_len)
+                std.sys.Stdio.eprintln("machine_create failed: $msg")
+                return 1
+            }
+
+            if (opts.fps > 0) {
+                CoreFfi.machine_fps(m, opts.fps)
+            }
+            let open_rc = CoreFfi.machine_open(
+                m,
+                std.bytes.of_str(opts.apk_path),
+                mut err_buf,
+                mut err_len
+            )
+            if (open_rc != 0) {
+                let msg = decode_err(err_buf, err_len)
+                CoreFfi.machine_destroy(m)
+                std.sys.Stdio.eprintln("machine_open failed: $msg")
+                return 1
+            }
+            if (opts.mcp) {
+                return run_mcp_server(move m, cfg, opts.sys_dir, opts.fps)
+            }
+            if (opts.daemon_port > 0) {
+                return run_daemon_loop(move m, cfg, opts.sys_dir, opts.fps, opts.daemon_port, opts.daemon_fd)
+            }
+            if (opts.serve_port > 0) {
+                return run_serve_loop(move m, cfg, opts.sys_dir, opts.fps, opts.serve_port, opts.ws_fds)
+            }
+            if (opts.headless) {
+                let _next = CoreFfi.machine_step(m, 16_000_000)
+                let sz = CoreFfi.machine_size(m)
+                write_line("machine booted: ${sz.w}x${sz.h}")
+                CoreFfi.machine_destroy(m)
+                return 0
+            }
+            let win_rc = CoreFfi.machine_run_window(
+                m,
+                std.bytes.of_str(opts.sys_dir),
+                cfg.w,
+                cfg.h,
+                cfg.dpi,
+                cfg.ram_mb,
+                cfg.budget_mb,
+                cfg.net,
+                opts.fps
+            )
+            CoreFfi.machine_destroy(m)
+            if (win_rc == 0) { 0 } else { 1 }
+        }
+    }
+}
