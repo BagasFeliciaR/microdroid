@@ -1,0 +1,155 @@
+// Pure-Blood port of `core/src/zip.rs`:
+// ZIP EOCD scan, Central Directory FNV-1a index builder, and entry lookup.
+// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 13).
+
+@overflow(wrap)
+priv fn zip_mul32(a: u32, b: u32) -> u32 {
+    a * b
+}
+
+priv fn zip_fnv1a32(b: [u8], start: u64, len: u64) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for i in 0..len {
+        h = zip_mul32(h ^ b[start + i].to_u32(), 0x01000193)
+    }
+    h
+}
+
+priv fn zip_rd16(d: [u8], o: u64) -> u64 {
+    if (o + 2 > d.len()) {
+        return 0
+    }
+    d[o].to_u64() | (d[o + 1].to_u64() << 8)
+}
+
+priv fn zip_rd32(d: [u8], o: u64) -> u64 {
+    if (o + 4 > d.len()) {
+        return 0
+    }
+    d[o].to_u64()
+        | (d[o + 1].to_u64() << 8)
+        | (d[o + 2].to_u64() << 16)
+        | (d[o + 3].to_u64() << 24)
+}
+
+priv fn zip_next_pow2(n: u64) -> u64 {
+    let p: u64 = 1
+    while (p < n) {
+        p = p << 1
+    }
+    p
+}
+
+priv fn zip_find_eocd(d: [u8]) -> Option<u64> {
+    if (d.len() < 22) {
+        return .None
+    }
+    let start: u64 = if (d.len() > 66000) { d.len() - 66000 } else { 0 }
+    let e = d.len() - 22
+    while (true) {
+        if (zip_rd32(d, e) == 0x06054b50) {
+            return .Some(e)
+        }
+        if (e <= start) {
+            break
+        }
+        e -= 1
+    }
+    .None
+}
+
+@export("microdroid_blood_zip_end")
+pub fn microdroid_blood_zip_end(d: [u8], mut out_eocd: u64) -> i32 {
+    let .Some(e) = zip_find_eocd(d) else {
+        out_eocd = 0
+        return -1
+    }
+    out_eocd = e
+    0
+}
+
+@export("microdroid_blood_zip_parse")
+pub fn microdroid_blood_zip_parse(
+    d: [u8],
+    mut out_cd: u64,
+    mut out_count: u32,
+    mut tab: [u32],
+    mut order: [u32]
+) -> i32 {
+    let .Some(e) = zip_find_eocd(d) else {
+        return -1
+    }
+    let count = zip_rd16(d, e + 10)
+    let cd = zip_rd32(d, e + 16)
+    if (cd > d.len()) {
+        return -1
+    }
+    let cap = zip_next_pow2((count * 4) / 3 + 1)
+    out_cd = cd
+    out_count = count.to_u32()
+    if (tab.len() < cap || order.len() < count) {
+        return -2
+    }
+    for i in 0..cap {
+        tab[i] = 0
+    }
+    let mask = cap - 1
+    let o = cd
+    for i in 0..count {
+        if (o + 46 > d.len() || zip_rd32(d, o) != 0x02014b50) {
+            return -1
+        }
+        let n = zip_rd16(d, o + 28)
+        if (o + 46 + n > d.len()) {
+            return -1
+        }
+        let h = zip_fnv1a32(d, o + 46, n).to_u64() & mask
+        while (tab[h] != 0) {
+            h = (h + 1) & mask
+        }
+        tab[h] = o.to_u32()
+        order[i] = o.to_u32()
+        o += 46 + n + zip_rd16(d, o + 30) + zip_rd16(d, o + 32)
+        if (o > d.len()) {
+            return -1
+        }
+    }
+    0
+}
+
+@export("microdroid_blood_zip_find")
+pub fn microdroid_blood_zip_find(
+    d: [u8],
+    tab: [u32],
+    name: [u8],
+    mut out_off: u64
+) -> i32 {
+    if (tab.is_empty()) {
+        out_off = 0
+        return -1
+    }
+    let mask = tab.len() - 1
+    let h = zip_fnv1a32(name, 0, name.len()).to_u64() & mask
+    while (tab[h] != 0) {
+        let o = tab[h].to_u64()
+        if (o + 46 <= d.len()) {
+            let n = zip_rd16(d, o + 28)
+            if (n == name.len() && o + 46 + n <= d.len()) {
+                let eq = for i in 0..n {
+                    if (d[o + 46 + i] != name[i]) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if (eq) {
+                    out_off = o
+                    return 0
+                }
+            }
+        }
+        h = (h + 1) & mask
+    }
+    out_off = 0
+    -1
+}

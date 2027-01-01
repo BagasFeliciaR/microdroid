@@ -254,7 +254,7 @@ pub fn mcp_handle_static_json(line: str) -> Option<str> {
         return .None
     }
     if (m == "initialize") {
-        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"microdroid\",\"version\":\"0.16.0\"}}"
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"microdroid\",\"version\":\"0.17.0\"}}"
         return .Some(mcp_reply(id_raw, res))
     }
     if (m == "ping") {

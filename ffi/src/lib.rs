@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    16
+    17
 }
 
 #[cfg(not(test))]
@@ -1832,6 +1832,20 @@ extern "C" {
         seal: u8,
         tag_ptr: *mut u8, tag_len: usize,
     ) -> i32;
+    fn microdroid_blood_zip_end(d_ptr: *const u8, d_len: usize, out_eocd: *mut u64) -> i32;
+    fn microdroid_blood_zip_parse(
+        d_ptr: *const u8, d_len: usize,
+        out_cd: *mut u64,
+        out_count: *mut u32,
+        tab_ptr: *mut u32, tab_len: usize,
+        order_ptr: *mut u32, order_len: usize,
+    ) -> i32;
+    fn microdroid_blood_zip_find(
+        d_ptr: *const u8, d_len: usize,
+        tab_ptr: *const u32, tab_len: usize,
+        name_ptr: *const u8, name_len: usize,
+        out_off: *mut u64,
+    ) -> i32;
 }
 
 #[no_mangle]
@@ -1861,19 +1875,62 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
             microdroid_blood_aes_ctr,
             microdroid_blood_aes_gcm,
         );
+        tinydroid_core::zip::register_blood(
+            microdroid_blood_zip_end,
+            microdroid_blood_zip_parse,
+            microdroid_blood_zip_find,
+        );
         u8::from(
             tinydroid_core::certs::blood_active()
                 && tinydroid_core::lang::blood_active()
                 && tinydroid_core::casing::blood_active()
                 && tinydroid_core::zone::blood_active()
                 && tinydroid_core::inflate::blood_active()
-                && tinydroid_core::crypto::blood_active(),
+                && tinydroid_core::crypto::blood_active()
+                && tinydroid_core::zip::blood_active(),
         )
     }
     #[cfg(test)]
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_zip_read_entry(
+    path_ptr: *const u8,
+    path_len: usize,
+    entry_ptr: *const u8,
+    entry_len: usize,
+    out_count: *mut u32,
+    out_size: *mut u32,
+) -> i32 {
+    let Some(path) = (unsafe { slice_str(path_ptr, path_len) }) else {
+        return -1;
+    };
+    let Some(entry) = (unsafe { slice_str(entry_ptr, entry_len) }) else {
+        return -1;
+    };
+    let Ok(data) = std::fs::read(&path) else {
+        return -2;
+    };
+    let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
+    let res = tinydroid_core::zip::Zip::parse(leaked, &path).and_then(|z| {
+        let count = z.count;
+        let bytes = z.read(&entry)?;
+        Some((count, bytes.len() as u32))
+    });
+    unsafe { drop(Box::from_raw(leaked as *const [u8] as *mut [u8])) };
+    let Some((count, size)) = res else {
+        return -3;
+    };
+    if !out_count.is_null() {
+        unsafe { *out_count = count };
+    }
+    if !out_size.is_null() {
+        unsafe { *out_size = size };
+    }
+    0
 }
 
 #[no_mangle]
@@ -3496,8 +3553,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_16() {
-        assert_eq!(microdroid_abi_version(), 16);
+    fn abi_version_is_17() {
+        assert_eq!(microdroid_abi_version(), 17);
     }
 
     #[test]

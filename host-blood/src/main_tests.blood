@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 16" {
+test "abi version is 17" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 16)
+        assert(CoreFfi.abi_version() == 17)
     }
 }
 
@@ -765,5 +765,19 @@ test "crypto_aes_and_gcm_via_core_use_blood_hook" {
         assert(CoreFfi.crypto_aes_gcm_core(zkey.view_of(), nonce.view_of(), empty.view_of(), mut data.items.slice_mut(0, 16), 1, mut tag.items.slice_mut(0, 16)) == 0)
         assert(bytes_to_hex(data.view_of(), 16) == "0388dace60b6a392f328c2b971b2fe78")
         assert(bytes_to_hex(tag.view_of(), 16) == "ab6e47d42cec13bdf53a67b21257bddf")
+    }
+}
+
+test "zip_parse_and_read_via_core_uses_blood_hook_on_real_apk" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let apk = std.bytes.of_str("../image/system/app/home.apk")
+        let count: u32 = 0
+        let size: u32 = 0
+        assert(CoreFfi.zip_read_entry_core(apk.view_of(), std.bytes.of_str("AndroidManifest.xml"), mut count, mut size) == 0)
+        assert(count >= 3 && size > 100)
+        assert(CoreFfi.zip_read_entry_core(apk.view_of(), std.bytes.of_str("classes.dex"), mut count, mut size) == 0)
+        assert(size > 100)
+        assert(CoreFfi.zip_read_entry_core(apk.view_of(), std.bytes.of_str("no-such-file.txt"), mut count, mut size) != 0)
     }
 }

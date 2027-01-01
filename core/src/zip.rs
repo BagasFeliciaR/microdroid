@@ -2,6 +2,43 @@
 //! entry, so a 27,000-entry APK costs about 200 KiB instead of megabytes.
 use crate::dex::{hash_bytes, rd16, rd32};
 use crate::vm::Vm;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub type BloodZipEndFn = unsafe extern "C" fn(*const u8, usize, *mut u64) -> i32;
+pub type BloodZipParseFn = unsafe extern "C" fn(
+    *const u8, usize,
+    *mut u64,
+    *mut u32,
+    *mut u32, usize,
+    *mut u32, usize,
+) -> i32;
+pub type BloodZipFindFn = unsafe extern "C" fn(
+    *const u8, usize,
+    *const u32, usize,
+    *const u8, usize,
+    *mut u64,
+) -> i32;
+
+static BLOOD_END: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_PARSE: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_FIND: AtomicUsize = AtomicUsize::new(0);
+
+/// Register pure-Blood implementations for ZIP EOCD scan, index build, and lookup.
+pub fn register_blood(
+    end_fn: BloodZipEndFn,
+    parse_fn: BloodZipParseFn,
+    find_fn: BloodZipFindFn,
+) {
+    BLOOD_END.store(end_fn as usize, Ordering::Release);
+    BLOOD_PARSE.store(parse_fn as usize, Ordering::Release);
+    BLOOD_FIND.store(find_fn as usize, Ordering::Release);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_END.load(Ordering::Acquire) != 0
+        && BLOOD_PARSE.load(Ordering::Acquire) != 0
+        && BLOOD_FIND.load(Ordering::Acquire) != 0
+}
 
 #[cfg_attr(test, derive(Default))]
 pub struct Zip { pub data: &'static [u8], pub cd: usize, pub count: u32, tab: Vec<u32>, order: Vec<u32>, pub path: String }
@@ -33,7 +70,20 @@ impl Entry {
 impl Zip {
     pub fn open(vm: &mut Vm, path: &str) -> Option<Zip> { let d = vm.ext.files.map_file(path)?; Zip::parse(d, path) }
     /// Where the list of entries ends
-    fn end(d: &[u8]) -> Option<usize> { (d.len().saturating_sub(66000)..=d.len().checked_sub(22)?).rev().find(|e| rd32(d, *e) == 0x0605_4b50) }
+    fn end(d: &[u8]) -> Option<usize> {
+        let fp = BLOOD_END.load(Ordering::Acquire);
+        if fp != 0 {
+            let start = d.len().saturating_sub(66000);
+            crate::mem::at(d, start, d.len() - start);
+            let f: BloodZipEndFn = unsafe { std::mem::transmute(fp) };
+            let mut e: u64 = 0;
+            if unsafe { f(d.as_ptr(), d.len(), &mut e) } == 0 {
+                return Some(e as usize);
+            }
+            return None;
+        }
+        (d.len().saturating_sub(66000)..=d.len().checked_sub(22)?).rev().find(|e| rd32(d, *e) == 0x0605_4b50)
+    }
     /// What people have to say about all of it
     pub fn comment(&self) -> &'static [u8] { Zip::end(self.data).and_then(|e| self.data.get(e + 22..e + 22 + rd16(self.data, e + 20) as usize)).unwrap_or(&[]) }
     pub fn parse(data: &'static [u8], path: &str) -> Option<Zip> {
@@ -42,6 +92,30 @@ impl Zip {
         let cd = rd32(data, e + 16) as usize;
         if cd > data.len() { return None; }
         let cap = (count as usize * 4 / 3 + 1).next_power_of_two();
+        let fp = BLOOD_PARSE.load(Ordering::Acquire);
+        if fp != 0 {
+            if cd <= e {
+                crate::mem::at(data, cd, e - cd);
+            }
+            let f: BloodZipParseFn = unsafe { std::mem::transmute(fp) };
+            let mut tab = vec![0u32; cap];
+            let mut order = vec![0u32; count as usize];
+            let mut out_cd: u64 = 0;
+            let mut out_count: u32 = 0;
+            let rc = unsafe {
+                f(
+                    data.as_ptr(), data.len(),
+                    &mut out_cd,
+                    &mut out_count,
+                    tab.as_mut_ptr(), tab.len(),
+                    order.as_mut_ptr(), order.len(),
+                )
+            };
+            if rc == 0 {
+                return Some(Zip { data, cd: out_cd as usize, count: out_count, tab, order, path: path.to_string() });
+            }
+            return None;
+        }
         let mut tab = vec![0u32; cap];
         let mut order = Vec::with_capacity(count as usize);
         let mut o = cd;
@@ -62,6 +136,24 @@ impl Zip {
     /// One without anything in it
     pub fn none(path: &str) -> Zip { Zip { data: &[], cd: 0, count: 0, tab: vec![0], order: vec![], path: path.to_string() } }
     pub fn find(&self, name: &[u8]) -> Option<*const u8> {
+        let fp = BLOOD_FIND.load(Ordering::Acquire);
+        if fp != 0 {
+            let f: BloodZipFindFn = unsafe { std::mem::transmute(fp) };
+            let mut off: u64 = 0;
+            let rc = unsafe {
+                f(
+                    self.data.as_ptr(), self.data.len(),
+                    self.tab.as_ptr(), self.tab.len(),
+                    name.as_ptr(), name.len(),
+                    &mut off,
+                )
+            };
+            return if rc == 0 {
+                Some(unsafe { self.data.as_ptr().add(off as usize) })
+            } else {
+                None
+            };
+        }
         let m = self.tab.len() - 1;
         let mut h = hash_bytes(name) as usize & m;
         while self.tab[h] != 0 {
