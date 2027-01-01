@@ -149,9 +149,13 @@ impl Track {
     fn hevc(&self) -> bool { matches!(&self.codec, b"hvc1" | b"hev1" | b"bvc1") && self.config.len() > 22 }
     /// Is there a decoder for these pictures? FFmpeg handles 8/10/12-bit HEVC when available.
     fn known(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let ffdec_ok = crate::fw::ffdec::available();
+        #[cfg(not(target_os = "linux"))]
+        let ffdec_ok = false;
         matches!(&self.codec, b"avc1" | b"avc3") && self.config.len() > 6
             || self.hevc()
-                && (crate::fw::ffdec::available()
+                && (ffdec_ok
                     || (self.config[16] & 3 == 1 && (self.config[17] | self.config[18]) & 7 == 0))
     }
     /// Bytes that hold the length of a unit, and the parameter sets with start codes
