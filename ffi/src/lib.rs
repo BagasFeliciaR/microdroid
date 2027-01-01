@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    15
+    16
 }
 
 #[cfg(not(test))]
@@ -1816,6 +1816,22 @@ extern "C" {
         blocks_ptr: *const u8,
         blocks_len: usize,
     ) -> i32;
+    fn microdroid_blood_aes_enc(rk_ptr: *const u8, rk_len: usize, blk_ptr: *mut u8, blk_len: usize) -> i32;
+    fn microdroid_blood_aes_dec(rk_ptr: *const u8, rk_len: usize, blk_ptr: *mut u8, blk_len: usize) -> i32;
+    fn microdroid_blood_aes_ctr(
+        rk_ptr: *const u8, rk_len: usize,
+        iv_ptr: *mut u8, iv_len: usize,
+        d_ptr: *mut u8, d_len: usize,
+        inc32: u8,
+    ) -> i32;
+    fn microdroid_blood_aes_gcm(
+        rk_ptr: *const u8, rk_len: usize,
+        nonce_ptr: *const u8, nonce_len: usize,
+        ad_ptr: *const u8, ad_len: usize,
+        d_ptr: *mut u8, d_len: usize,
+        seal: u8,
+        tag_ptr: *mut u8, tag_len: usize,
+    ) -> i32;
 }
 
 #[no_mangle]
@@ -1839,6 +1855,12 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
         );
         tinydroid_core::inflate::register_blood(microdroid_blood_inflate_whole);
         tinydroid_core::crypto::register_blood(microdroid_blood_crypto_compress);
+        tinydroid_core::crypto::register_blood_aes(
+            microdroid_blood_aes_enc,
+            microdroid_blood_aes_dec,
+            microdroid_blood_aes_ctr,
+            microdroid_blood_aes_gcm,
+        );
         u8::from(
             tinydroid_core::certs::blood_active()
                 && tinydroid_core::lang::blood_active()
@@ -1852,6 +1874,57 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_crypto_aes_block(
+    key_ptr: *const u8,
+    key_len: usize,
+    blk_ptr: *mut u8,
+    blk_len: usize,
+    enc: u8,
+) -> i32 {
+    if key_ptr.is_null() || blk_ptr.is_null() || blk_len < 16 || (key_len != 16 && key_len != 24 && key_len != 32) {
+        return -1;
+    }
+    let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
+    let mut b = [0u8; 16];
+    unsafe { std::ptr::copy_nonoverlapping(blk_ptr, b.as_mut_ptr(), 16) };
+    let aes = tinydroid_core::crypto::Aes::new(key);
+    if enc != 0 {
+        aes.enc(&mut b);
+    } else {
+        aes.dec(&mut b);
+    }
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), blk_ptr, 16) };
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_crypto_aes_gcm(
+    key_ptr: *const u8,
+    key_len: usize,
+    nonce_ptr: *const u8,
+    nonce_len: usize,
+    ad_ptr: *const u8,
+    ad_len: usize,
+    data_ptr: *mut u8,
+    data_len: usize,
+    seal: u8,
+    tag_ptr: *mut u8,
+    tag_len: usize,
+) -> i32 {
+    if key_ptr.is_null() || tag_ptr.is_null() || tag_len < 16 || (key_len != 16 && key_len != 24 && key_len != 32) {
+        return -1;
+    }
+    let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
+    let nonce = if nonce_len == 0 || nonce_ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(nonce_ptr, nonce_len) } };
+    let ad = if ad_len == 0 || ad_ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ad_ptr, ad_len) } };
+    let data = if data_len == 0 || data_ptr.is_null() { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(data_ptr, data_len) } };
+    let aes = tinydroid_core::crypto::Aes::new(key);
+    let tag = aes.gcm(nonce, ad, data, seal != 0);
+    unsafe { std::ptr::copy_nonoverlapping(tag.as_ptr(), tag_ptr, 16) };
+    0
 }
 
 #[no_mangle]
@@ -3423,8 +3496,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_15() {
-        assert_eq!(microdroid_abi_version(), 15);
+    fn abi_version_is_16() {
+        assert_eq!(microdroid_abi_version(), 16);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 15" {
+test "abi version is 16" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 15)
+        assert(CoreFfi.abi_version() == 16)
     }
 }
 
@@ -740,5 +740,30 @@ test "crypto_hashes_and_hmac_via_core_use_blood_hook" {
         let msg = std.bytes.of_str("what do ya want for nothing?")
         assert(CoreFfi.crypto_hmac_sha256_core(key.view_of(), msg.view_of(), mut out, mut out_len) == 0 && out_len == 32)
         assert(bytes_to_hex(out.view_of(), out_len) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    }
+}
+
+test "crypto_aes_and_gcm_via_core_use_blood_hook" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let key: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        let blk: Vec<u8> = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+        assert(CoreFfi.crypto_aes_block_core(key.view_of(), mut blk.items.slice_mut(0, 16), 1) == 0)
+        assert(bytes_to_hex(blk.view_of(), 16) == "69c4e0d86a7b0430d8cdb78070b4c55a")
+        assert(CoreFfi.crypto_aes_block_core(key.view_of(), mut blk.items.slice_mut(0, 16), 0) == 0)
+        assert(bytes_to_hex(blk.view_of(), 16) == "00112233445566778899aabbccddeeff")
+
+        let zkey = Vec.filled<u8>(16, 0)
+        let nonce = Vec.filled<u8>(12, 0)
+        let empty: Vec<u8> = []
+        let empty_ad: Vec<u8> = []
+        let tag = Vec.filled<u8>(16, 0)
+        assert(CoreFfi.crypto_aes_gcm_core(zkey.view_of(), nonce.view_of(), empty_ad.view_of(), mut empty.items.slice_mut(0, 0), 1, mut tag.items.slice_mut(0, 16)) == 0)
+        assert(bytes_to_hex(tag.view_of(), 16) == "58e2fccefa7e3061367f1d57a4e7455a")
+
+        let data = Vec.filled<u8>(16, 0)
+        assert(CoreFfi.crypto_aes_gcm_core(zkey.view_of(), nonce.view_of(), empty.view_of(), mut data.items.slice_mut(0, 16), 1, mut tag.items.slice_mut(0, 16)) == 0)
+        assert(bytes_to_hex(data.view_of(), 16) == "0388dace60b6a392f328c2b971b2fe78")
+        assert(bytes_to_hex(tag.view_of(), 16) == "ab6e47d42cec13bdf53a67b21257bddf")
     }
 }

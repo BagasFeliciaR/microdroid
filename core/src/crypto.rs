@@ -2,16 +2,47 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub type BloodCryptoCompressFn = unsafe extern "C" fn(u8, *mut u64, usize, *const u8, usize) -> i32;
+pub type BloodAesBlockFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32;
+pub type BloodAesCtrFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize, *mut u8, usize, u8) -> i32;
+pub type BloodAesGcmFn = unsafe extern "C" fn(
+    *const u8, usize,
+    *const u8, usize,
+    *const u8, usize,
+    *mut u8, usize,
+    u8,
+    *mut u8, usize,
+) -> i32;
 
 static BLOOD_COMPRESS: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_AES_ENC: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_AES_DEC: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_AES_CTR: AtomicUsize = AtomicUsize::new(0);
+static BLOOD_AES_GCM: AtomicUsize = AtomicUsize::new(0);
 
 /// Register pure-Blood implementation for MD5/SHA-1/SHA-224/SHA-256/SHA-384/SHA-512 block compression.
 pub fn register_blood(compress_fn: BloodCryptoCompressFn) {
     BLOOD_COMPRESS.store(compress_fn as usize, Ordering::Release);
 }
 
+/// Register pure-Blood implementations for AES-128/192/256 block, CTR, and GCM.
+pub fn register_blood_aes(
+    enc_fn: BloodAesBlockFn,
+    dec_fn: BloodAesBlockFn,
+    ctr_fn: BloodAesCtrFn,
+    gcm_fn: BloodAesGcmFn,
+) {
+    BLOOD_AES_ENC.store(enc_fn as usize, Ordering::Release);
+    BLOOD_AES_DEC.store(dec_fn as usize, Ordering::Release);
+    BLOOD_AES_CTR.store(ctr_fn as usize, Ordering::Release);
+    BLOOD_AES_GCM.store(gcm_fn as usize, Ordering::Release);
+}
+
 pub fn blood_active() -> bool {
     BLOOD_COMPRESS.load(Ordering::Acquire) != 0
+        && BLOOD_AES_ENC.load(Ordering::Acquire) != 0
+        && BLOOD_AES_DEC.load(Ordering::Acquire) != 0
+        && BLOOD_AES_CTR.load(Ordering::Acquire) != 0
+        && BLOOD_AES_GCM.load(Ordering::Acquire) != 0
 }
 
 #[derive(Clone)]
@@ -223,6 +254,14 @@ impl Aes {
         Aes { rk: w.chunks(4).map(|c| { let mut r = [0; 16]; for i in 0..16 { r[i] = c[i / 4][i % 4]; } r }).collect() }
     }
     pub fn enc(&self, b: &mut [u8; 16]) {
+        let fp = BLOOD_AES_ENC.load(Ordering::Acquire);
+        if fp != 0 {
+            let f: BloodAesBlockFn = unsafe { std::mem::transmute(fp) };
+            let rk_ptr = self.rk.as_ptr().cast::<u8>();
+            if unsafe { f(rk_ptr, self.rk.len() * 16, b.as_mut_ptr(), 16) } == 0 {
+                return;
+            }
+        }
         let s = &sbox().0;
         let n = self.rk.len() - 1;
         for i in 0..16 { b[i] ^= self.rk[0][i]; }
@@ -233,6 +272,14 @@ impl Aes {
         }
     }
     pub fn dec(&self, b: &mut [u8; 16]) {
+        let fp = BLOOD_AES_DEC.load(Ordering::Acquire);
+        if fp != 0 {
+            let f: BloodAesBlockFn = unsafe { std::mem::transmute(fp) };
+            let rk_ptr = self.rk.as_ptr().cast::<u8>();
+            if unsafe { f(rk_ptr, self.rk.len() * 16, b.as_mut_ptr(), 16) } == 0 {
+                return;
+            }
+        }
         let s = &sbox().1;
         let n = self.rk.len() - 1;
         for i in 0..16 { b[i] ^= self.rk[n][i]; }
@@ -244,6 +291,14 @@ impl Aes {
         }
     }
     pub fn ctr(&self, iv: &mut [u8; 16], d: &mut [u8], inc32: bool) {
+        let fp = BLOOD_AES_CTR.load(Ordering::Acquire);
+        if fp != 0 {
+            let f: BloodAesCtrFn = unsafe { std::mem::transmute(fp) };
+            let rk_ptr = self.rk.as_ptr().cast::<u8>();
+            if unsafe { f(rk_ptr, self.rk.len() * 16, iv.as_mut_ptr(), 16, d.as_mut_ptr(), d.len(), u8::from(inc32)) } == 0 {
+                return;
+            }
+        }
         for c in d.chunks_mut(16) {
             let mut k = *iv;
             self.enc(&mut k);
@@ -253,6 +308,24 @@ impl Aes {
     }
     /// AES-GCM; returns the tag. `d` is processed in place.
     pub fn gcm(&self, nonce: &[u8], ad: &[u8], d: &mut [u8], seal: bool) -> [u8; 16] {
+        let fp = BLOOD_AES_GCM.load(Ordering::Acquire);
+        if fp != 0 {
+            let f: BloodAesGcmFn = unsafe { std::mem::transmute(fp) };
+            let rk_ptr = self.rk.as_ptr().cast::<u8>();
+            let mut tag = [0u8; 16];
+            if unsafe {
+                f(
+                    rk_ptr, self.rk.len() * 16,
+                    nonce.as_ptr(), nonce.len(),
+                    ad.as_ptr(), ad.len(),
+                    d.as_mut_ptr(), d.len(),
+                    u8::from(seal),
+                    tag.as_mut_ptr(), 16,
+                )
+            } == 0 {
+                return tag;
+            }
+        }
         let mut h = [0u8; 16];
         self.enc(&mut h);
         let h = u128::from_be_bytes(h);
