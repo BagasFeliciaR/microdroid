@@ -1,0 +1,121 @@
+// Pure-Blood port of path normalization & canonicalization:
+// `vfs::norm`, `watch::canon`, `links::canon`, and `links::stat` inode hash.
+// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 14).
+
+priv fn path_norm_str(p: str) -> str {
+    let parts = p.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let c = parts[i]
+        if (c.is_empty() || c == ".") {
+            continue
+        }
+        if (c == "..") {
+            if (!out.is_empty()) {
+                let _ = out.pop() catch {
+                    NotFound { .. } => break
+                }
+            }
+            continue
+        }
+        out.push(c.clone())
+    }
+    if (out.is_empty()) {
+        "/"
+    } else {
+        let joined = std.text.join(out, "/")
+        "/$joined"
+    }
+}
+
+priv fn path_rewrite_prefix(p: str, from: str, to: str) -> Option<str> {
+    if (p == from) {
+        return .Some(to.clone())
+    }
+    if (p.starts_with(from) && p.len() > from.len() && p.byte(from.len()) == 47) {
+        let rest = p[from.len()..p.len()].clone()
+        return .Some("$to$rest")
+    }
+    .None
+}
+
+priv fn path_watch_canon_str(p: str) -> str {
+    let n = path_norm_str(p)
+    if (path_rewrite_prefix(n, "/sdcard", "/storage/emulated/0") is .Some(r)) {
+        return r
+    }
+    if (path_rewrite_prefix(n, "/storage/self/primary", "/storage/emulated/0") is .Some(r)) {
+        return r
+    }
+    if (path_rewrite_prefix(n, "/data/user/0", "/data/data") is .Some(r)) {
+        return r
+    }
+    n
+}
+
+priv fn path_links_canon_str(p: str) -> str {
+    let n = path_watch_canon_str(p)
+    if (path_rewrite_prefix(n, "/data/data", "/data/user/0") is .Some(r)) {
+        return r
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn path_ino_step(h: u64, c: u64) -> u64 {
+    ((h * 31 + c) & 0xffffffff) | (1 << 50)
+}
+
+priv fn path_write_out(s: str, mut out: [u8], mut out_len: u64) -> i32 {
+    let b = std.bytes.of_str(s)
+    out_len = b.len()
+    if (b.len() > out.len()) {
+        return -2
+    }
+    for i in 0..b.len() {
+        out[i] = b[i]
+    }
+    0
+}
+
+@export("microdroid_blood_vfs_norm")
+pub fn microdroid_blood_vfs_norm(p: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    let s = std.text.from_utf8_slice(p) catch {
+        std.Malformed { .. } => {
+            out_len = 0
+            return -1
+        }
+    }
+    path_write_out(path_norm_str(s), mut out, mut out_len)
+}
+
+@export("microdroid_blood_watch_canon")
+pub fn microdroid_blood_watch_canon(p: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    let s = std.text.from_utf8_slice(p) catch {
+        std.Malformed { .. } => {
+            out_len = 0
+            return -1
+        }
+    }
+    path_write_out(path_watch_canon_str(s), mut out, mut out_len)
+}
+
+@export("microdroid_blood_links_canon")
+pub fn microdroid_blood_links_canon(p: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    let s = std.text.from_utf8_slice(p) catch {
+        std.Malformed { .. } => {
+            out_len = 0
+            return -1
+        }
+    }
+    path_write_out(path_links_canon_str(s), mut out, mut out_len)
+}
+
+@export("microdroid_blood_links_ino")
+pub fn microdroid_blood_links_ino(p: [u8]) -> u64 {
+    let h: u64 = 1 << 50
+    for i in 0..p.len() {
+        h = path_ino_step(h, p[i].to_u64())
+    }
+    h
+}

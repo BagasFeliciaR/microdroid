@@ -5,6 +5,42 @@ use crate::watch::{self, Ear, Watch};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub type BloodPathFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize, *mut usize) -> i32;
+
+static BLOOD_NORM: AtomicUsize = AtomicUsize::new(0);
+
+/// Register pure-Blood implementation for `vfs::norm`.
+pub fn register_blood_norm(f: BloodPathFn) {
+    BLOOD_NORM.store(f as usize, Ordering::Release);
+}
+
+pub fn blood_norm_active() -> bool {
+    BLOOD_NORM.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn call_blood_path(fp: usize, p: &str) -> Option<String> {
+    if fp == 0 {
+        return None;
+    }
+    let f: BloodPathFn = unsafe { std::mem::transmute(fp) };
+    let mut cap = (p.len() + 64).max(128);
+    loop {
+        let mut buf = vec![0u8; cap];
+        let mut out_len = 0usize;
+        let rc = unsafe { f(p.as_ptr(), p.len(), buf.as_mut_ptr(), buf.len(), &mut out_len) };
+        if rc == -2 && out_len > cap && out_len <= (1 << 20) {
+            cap = out_len;
+            continue;
+        }
+        if rc == 0 && out_len <= buf.len() {
+            buf.truncate(out_len);
+            return String::from_utf8(buf).ok();
+        }
+        return None;
+    }
+}
 
 pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
@@ -329,6 +365,9 @@ impl MemFs {
     pub fn new() -> MemFs { let mut m = MemFs::default(); m.next = 2; m.tree.insert("/".into(), Ent::Dir(1)); m }
     fn ino(&mut self) -> u64 { self.next += 1; self.next }
     fn norm(p: &str) -> String {
+        if let Some(s) = call_blood_path(BLOOD_NORM.load(Ordering::Acquire), p) {
+            return s;
+        }
         let mut v: Vec<&str> = Vec::new();
         for c in p.split('/') { match c { "" | "." => {} ".." => { v.pop(); } c => v.push(c) } }
         format!("/{}", v.join("/"))

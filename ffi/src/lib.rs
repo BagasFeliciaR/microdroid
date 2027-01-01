@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    17
+    18
 }
 
 #[cfg(not(test))]
@@ -1846,6 +1846,10 @@ extern "C" {
         name_ptr: *const u8, name_len: usize,
         out_off: *mut u64,
     ) -> i32;
+    fn microdroid_blood_vfs_norm(p_ptr: *const u8, p_len: usize, out_ptr: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
+    fn microdroid_blood_watch_canon(p_ptr: *const u8, p_len: usize, out_ptr: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
+    fn microdroid_blood_links_canon(p_ptr: *const u8, p_len: usize, out_ptr: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
+    fn microdroid_blood_links_ino(p_ptr: *const u8, p_len: usize) -> u64;
 }
 
 #[no_mangle]
@@ -1880,6 +1884,9 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
             microdroid_blood_zip_parse,
             microdroid_blood_zip_find,
         );
+        tinydroid_core::vfs::register_blood_norm(microdroid_blood_vfs_norm);
+        tinydroid_core::watch::register_blood_canon(microdroid_blood_watch_canon);
+        tinydroid_core::links::register_blood(microdroid_blood_links_canon, microdroid_blood_links_ino);
         u8::from(
             tinydroid_core::certs::blood_active()
                 && tinydroid_core::lang::blood_active()
@@ -1887,13 +1894,49 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
                 && tinydroid_core::zone::blood_active()
                 && tinydroid_core::inflate::blood_active()
                 && tinydroid_core::crypto::blood_active()
-                && tinydroid_core::zip::blood_active(),
+                && tinydroid_core::zip::blood_active()
+                && tinydroid_core::vfs::blood_norm_active()
+                && tinydroid_core::watch::blood_canon_active()
+                && tinydroid_core::links::blood_active(),
         )
     }
     #[cfg(test)]
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_path_canon(
+    mode: u8,
+    p_ptr: *const u8,
+    p_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let Some(p) = (unsafe { slice_str(p_ptr, p_len) }) else {
+        return -1;
+    };
+    let res = match mode {
+        0 => tinydroid_core::vfs::norm(&p),
+        1 => tinydroid_core::watch::canon(&p),
+        2 => tinydroid_core::links::canon_path(&p),
+        _ => return -1,
+    };
+    let bytes = res.as_bytes();
+    if !out_len.is_null() {
+        unsafe { *out_len = bytes.len() };
+    }
+    if bytes.len() > out_cap {
+        return -2;
+    }
+    if !out_buf.is_null() && !bytes.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+        }
+    }
+    0
 }
 
 #[no_mangle]
@@ -3553,8 +3596,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_17() {
-        assert_eq!(microdroid_abi_version(), 17);
+    fn abi_version_is_18() {
+        assert_eq!(microdroid_abi_version(), 18);
     }
 
     #[test]

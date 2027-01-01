@@ -146,7 +146,21 @@ const SHARED: &str = "/storage/emulated/0/";
 /// Does the media store want to know of it? What lies in the folders of single apps is nobody else's business.
 fn media(p: &str) -> bool { p.strip_prefix(SHARED).is_some_and(|r| !r.is_empty() && !r.starts_with("Android/data/") && !r.starts_with("Android/obb/") && !r.contains(".thumbnails/")) }
 /// One name for every file
+static BLOOD_CANON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register pure-Blood implementation for `watch::canon`.
+pub fn register_blood_canon(f: crate::vfs::BloodPathFn) {
+    BLOOD_CANON.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+pub fn blood_canon_active() -> bool {
+    BLOOD_CANON.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 pub fn canon(p: &str) -> String {
+    if let Some(s) = crate::vfs::call_blood_path(BLOOD_CANON.load(std::sync::atomic::Ordering::Acquire), p) {
+        return s;
+    }
     let p = crate::vfs::norm(p);
     for (a, b) in [("/sdcard", "/storage/emulated/0"), ("/storage/self/primary", "/storage/emulated/0"), ("/data/user/0", "/data/data")] { if let Some(r) = p.strip_prefix(a) { if r.is_empty() || r.starts_with('/') { return format!("{b}{r}"); } } }
     p

@@ -15,7 +15,31 @@ pub const O_NOFOLLOW: i32 = 0o100000;
 pub struct Links { map: BTreeMap<String, String>, size: u64 }
 
 /// The one name that a place has here. Like `watch::canon`, but with the name of the storage that apps are told.
-fn canon(p: &str) -> String { let p = crate::watch::canon(p); match p.strip_prefix("/data/data") { Some(r) if r.is_empty() || r.starts_with('/') => format!("/data/user/0{r}"), _ => p } }
+pub type BloodLinksInoFn = unsafe extern "C" fn(*const u8, usize) -> u64;
+
+static BLOOD_CANON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BLOOD_INO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Register pure-Blood implementations for `links::canon` and `links::stat` inode hash.
+pub fn register_blood(canon_fn: crate::vfs::BloodPathFn, ino_fn: BloodLinksInoFn) {
+    BLOOD_CANON.store(canon_fn as usize, std::sync::atomic::Ordering::Release);
+    BLOOD_INO.store(ino_fn as usize, std::sync::atomic::Ordering::Release);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_CANON.load(std::sync::atomic::Ordering::Acquire) != 0
+        && BLOOD_INO.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+pub fn canon_path(p: &str) -> String { canon(p) }
+
+fn canon(p: &str) -> String {
+    if let Some(s) = crate::vfs::call_blood_path(BLOOD_CANON.load(std::sync::atomic::Ordering::Acquire), p) {
+        return s;
+    }
+    let p = crate::watch::canon(p);
+    match p.strip_prefix("/data/data") { Some(r) if r.is_empty() || r.starts_with('/') => format!("/data/user/0{r}"), _ => p }
+}
 
 impl Links {
     /// What the file has that is not known yet: another process of this device may have made some.
@@ -73,7 +97,17 @@ impl Links {
     fn under<'a>(&'a self, d: &str) -> impl Iterator<Item = &'a String> + 'a { let d = format!("{}/", d.trim_end_matches('/')); self.map.range(d.clone()..).map(|x| x.0).take_while(move |p| p.starts_with(&d)) }
     pub fn any_in(&self, d: &str) -> bool { self.under(d).next().is_some() }
     pub fn list(&self, d: &str) -> Vec<String> { let n = d.trim_end_matches('/').len() + 1; self.under(d).map(|p| &p[n..]).filter(|n| !n.contains('/')).map(|n| n.to_string()).collect() }
-    pub fn stat(&self, p: &str) -> Option<Stat> { let t = self.map.get(p)?; Some(Stat { mode: S_LNK | 0o777, size: t.len() as u64, mtime: 0, ino: p.bytes().fold(1 << 50, |h: u64, c| h.wrapping_mul(31).wrapping_add(c as u64) & 0xffff_ffff | 1 << 50), nlink: 1 }) }
+    pub fn stat(&self, p: &str) -> Option<Stat> {
+        let t = self.map.get(p)?;
+        let fp = BLOOD_INO.load(std::sync::atomic::Ordering::Acquire);
+        let ino = if fp != 0 {
+            let f: BloodLinksInoFn = unsafe { std::mem::transmute(fp) };
+            unsafe { f(p.as_ptr(), p.len()) }
+        } else {
+            p.bytes().fold(1 << 50, |h: u64, c| h.wrapping_mul(31).wrapping_add(c as u64) & 0xffff_ffff | 1 << 50)
+        };
+        Some(Stat { mode: S_LNK | 0o777, size: t.len() as u64, mtime: 0, ino, nlink: 1 })
+    }
     pub fn add(&mut self, fs: &mut dyn Fs, p: &str, to: &str) -> Result<(), i32> {
         if p.contains(['\0', '\n']) || to.contains(['\0', '\n']) { return Err(EINVAL); }
         self.note(fs, &format!("{p}\0{to}\n"))?;

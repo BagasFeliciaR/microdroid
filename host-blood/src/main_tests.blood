@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 17" {
+test "abi version is 18" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 17)
+        assert(CoreFfi.abi_version() == 18)
     }
 }
 
@@ -779,5 +779,28 @@ test "zip_parse_and_read_via_core_uses_blood_hook_on_real_apk" {
         assert(CoreFfi.zip_read_entry_core(apk.view_of(), std.bytes.of_str("classes.dex"), mut count, mut size) == 0)
         assert(size > 100)
         assert(CoreFfi.zip_read_entry_core(apk.view_of(), std.bytes.of_str("no-such-file.txt"), mut count, mut size) != 0)
+    }
+}
+
+test "path_norm_and_canon_via_core_use_blood_hook" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let out = Vec.filled<u8>(256, 0)
+        let out_len: u64 = 0
+
+        assert(CoreFfi.path_canon_core(0, std.bytes.of_str("/a/b/../c//./d"), mut out, mut out_len) == 0)
+        assert(decode_err(out, out_len) == "/a/c/d")
+
+        assert(CoreFfi.path_canon_core(0, std.bytes.of_str("/../.."), mut out, mut out_len) == 0)
+        assert(decode_err(out, out_len) == "/")
+
+        assert(CoreFfi.path_canon_core(1, std.bytes.of_str("/sdcard/Download/a.apk"), mut out, mut out_len) == 0)
+        assert(decode_err(out, out_len) == "/storage/emulated/0/Download/a.apk")
+
+        assert(CoreFfi.path_canon_core(1, std.bytes.of_str("/data/user/0/pkg"), mut out, mut out_len) == 0)
+        assert(decode_err(out, out_len) == "/data/data/pkg")
+
+        assert(CoreFfi.path_canon_core(2, std.bytes.of_str("/data/data/a/usr/../usr/libz.so"), mut out, mut out_len) == 0)
+        assert(decode_err(out, out_len) == "/data/user/0/a/usr/libz.so")
     }
 }
