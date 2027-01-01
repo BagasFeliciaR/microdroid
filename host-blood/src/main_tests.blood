@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 19" {
+test "abi version is 20" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 19)
+        assert(CoreFfi.abi_version() == 20)
     }
 }
 
@@ -912,5 +912,64 @@ test "robot_axml_flag_and_apk_via_core_use_blood_hook" {
 
         let dbg = CoreFfi.robot_apk_debuggable_core(std.bytes.of_str("../image/system/app/home.apk"))
         assert(dbg == 0 || dbg == 1)
+    }
+}
+
+priv fn near_test_push_part(mut b: Vec<u8>, sum: u32, kind: u8, items: [u32]) {
+    robot_push_u32(mut b, sum)
+    robot_push_u32(mut b, items.len().to_u32() | (kind.to_u32() << 24))
+    for i in 0..items.len() {
+        let it = items[i]
+        b.push(((it >> 8) & 0xff).to_u8())
+        b.push(((it >> 16) & 0xff).to_u8())
+        b.push((it & 0xff).to_u8())
+    }
+}
+
+priv fn near_test_magic() -> Vec<u8> {
+    [109, 103, 116, 50]
+}
+
+test "near_mgt2_validate_differs_and_merge_via_core_use_blood_hook" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let empty = near_test_magic()
+        assert(CoreFfi.near_validate_core(empty.view_of()) == 0)
+        assert(CoreFfi.near_validate_core(std.bytes.of_str("mgp1")) == -1)
+        assert(CoreFfi.near_validate_core(std.bytes.of_str("")) == -1)
+
+        let p = near_test_magic()
+        let p_items: Vec<u32> = [(1 << 8) | 0, (65535 << 8) | 3]
+        near_test_push_part(mut p, 5, 0, p_items.view_of())
+        let q_items: Vec<u32> = [(0 << 8) | 1]
+        near_test_push_part(mut p, 5, 1, q_items.view_of())
+        assert(CoreFfi.near_validate_core(p.view_of()) == 2)
+        assert(CoreFfi.near_validate_core(p.slice(0, p.len() - 1)) == -1)
+
+        // differs: identical / empty / small vs large / age change
+        let l80 = near_test_magic()
+        let items80: Vec<u32> = []
+        for i in 0..80 { items80.push((i.to_u32() << 8) | 0) }
+        near_test_push_part(mut l80, 1, 0, items80.view_of())
+        assert(CoreFfi.near_differs_core(l80.view_of(), l80.view_of()) == 0)
+        assert(CoreFfi.near_differs_core(empty.view_of(), empty.view_of()) == 0)
+        assert(CoreFfi.near_differs_core(empty.view_of(), l80.view_of()) == 1)
+        assert(CoreFfi.near_differs_core(l80.view_of(), empty.view_of()) == 1)
+
+        // merge: aging + PATIENCE drop + limit truncation
+        let old = near_test_magic()
+        let o1: Vec<u32> = [(1 << 8) | 0, (2 << 8) | 1, (3 << 8) | 5]
+        let o2: Vec<u32> = [(9 << 8) | 0]
+        near_test_push_part(mut old, 5, 0, o1.view_of())
+        near_test_push_part(mut old, 7, 0, o2.view_of())
+        let now = near_test_magic()
+        let n1: Vec<u32> = [(2 << 8) | 0, (4 << 8) | 0]
+        near_test_push_part(mut now, 5, 0, n1.view_of())
+        let out = Vec.filled<u8>(256, 0)
+        let out_len: u64 = 0
+        assert(CoreFfi.near_merge_core(now.view_of(), old.view_of(), 1, 100, 0, mut out, mut out_len) == 0)
+        assert(CoreFfi.near_validate_core(out.slice(0, out_len)) == 2)
+        assert(CoreFfi.near_merge_core(now.view_of(), old.view_of(), 1, 2, 0, mut out, mut out_len) == 0)
+        assert(CoreFfi.near_validate_core(out.slice(0, out_len)) == 1)
     }
 }

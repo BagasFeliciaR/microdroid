@@ -11,9 +11,61 @@
 //! Who is used? The interpreter asks for a class, a method or a static field by its number in the DEX file, and the answers of late are in one small table
 //! (answers.rs). It is emptied every few seconds: whoever is used after that is asked for once more, and that is written down. The same goes for what virtual
 //! methods are for a class (`imt`), and what a class is (`isa_cache`). After some looks that is enough for one start.
+use std::sync::OnceLock;
 use crate::class::*;
 use crate::dex::{rd32, Dex};
 use crate::vm::*;
+
+pub type BloodNearValidateFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+pub type BloodNearDiffersFn = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> i32;
+pub type BloodNearMergeFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    u8,
+    u32,
+    u32,
+    *mut u8,
+    usize,
+    *mut usize,
+) -> i32;
+
+static BLOOD_VALIDATE: OnceLock<BloodNearValidateFn> = OnceLock::new();
+static BLOOD_DIFFERS: OnceLock<BloodNearDiffersFn> = OnceLock::new();
+static BLOOD_MERGE: OnceLock<BloodNearMergeFn> = OnceLock::new();
+
+pub fn register_blood(
+    validate: BloodNearValidateFn,
+    differs: BloodNearDiffersFn,
+    merge: BloodNearMergeFn,
+) {
+    let _ = BLOOD_VALIDATE.set(validate);
+    let _ = BLOOD_DIFFERS.set(differs);
+    let _ = BLOOD_MERGE.set(merge);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_VALIDATE.get().is_some()
+        && BLOOD_DIFFERS.get().is_some()
+        && BLOOD_MERGE.get().is_some()
+}
+
+pub fn validate_mgt2(b: &[u8]) -> i32 {
+    read(b).map_or(-1, |v| v.len() as i32)
+}
+
+pub fn differs_mgt2(old_b: &[u8], new_b: &[u8]) -> i32 {
+    let (Some(o), Some(n)) = (read(old_b), read(new_b)) else {
+        return -1;
+    };
+    i32::from(differs(&o, &n))
+}
+
+pub fn merge_mgt2(now_b: &[u8], old_b: &[u8], count: bool, most: [usize; 2]) -> Option<Vec<u8>> {
+    let (now, old) = (read(now_b)?, read(old_b)?);
+    Some(bytes(&merge(now, &old, count, most)))
+}
 
 /// After the first picture: so long everything is needed for the first time, and that says nothing
 const START: u64 = 6_000_000_000;
@@ -171,6 +223,48 @@ fn write(vm: &mut Vm) {
 fn keep(vm: &mut Vm, name: &str, new: Vec<Part>, is: &[Part]) { if differs(is, &new) { vm.host.vault(name, Some(&bytes(&new))); vm.near.writes += 1; } }
 /// `now`: who was used in this start. If that `count`s, those of `old` that were not are one start further away from it. The most recent ones first, up to `most`
 fn merge(now: Vec<Part>, old: &[Part], count: bool, most: [usize; 2]) -> Vec<Part> {
+    if let Some(f) = BLOOD_MERGE.get() {
+        let nb = bytes(&now);
+        let ob = bytes(old);
+        let mut out = vec![0u8; (nb.len() + ob.len()).max(64)];
+        let mut out_len = 0usize;
+        let mut rc = unsafe {
+            f(
+                nb.as_ptr(),
+                nb.len(),
+                ob.as_ptr(),
+                ob.len(),
+                u8::from(count),
+                most[0] as u32,
+                most[1] as u32,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        };
+        if rc == -2 && out_len > out.len() {
+            out.resize(out_len, 0);
+            rc = unsafe {
+                f(
+                    nb.as_ptr(),
+                    nb.len(),
+                    ob.as_ptr(),
+                    ob.len(),
+                    u8::from(count),
+                    most[0] as u32,
+                    most[1] as u32,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                )
+            };
+        }
+        if rc == 0 {
+            if let Some(res) = read(&out[..out_len]) {
+                return res;
+            }
+        }
+    }
     let mut v = now;
     for o in old {
         let i = v.iter().position(|p| p.sum == o.sum && p.kind == o.kind).unwrap_or_else(|| { v.push(Part { l: vec![], ..*o }); v.len() - 1 });
@@ -189,6 +283,14 @@ fn merge(now: Vec<Part>, old: &[Part], count: bool, most: [usize; 2]) -> Vec<Par
 }
 /// Does `new` say something else than what is in the file, for so many classes that it is worth writing?
 fn differs(old: &[Part], new: &[Part]) -> bool {
+    if let Some(f) = BLOOD_DIFFERS.get() {
+        let ob = bytes(old);
+        let nb = bytes(new);
+        let rc = unsafe { f(ob.as_ptr(), ob.len(), nb.as_ptr(), nb.len()) };
+        if rc >= 0 {
+            return rc != 0;
+        }
+    }
     let all = |l: &[Part]| l.iter().flat_map(|p| p.l.iter().map(|x| (p.sum, p.kind, *x))).collect::<std::collections::HashSet<_>>();
     let (o, n) = (all(old), all(new));
     n.difference(&o).count().max(o.len().saturating_sub(n.len())) * PART > n.len()
@@ -203,6 +305,11 @@ fn bytes(l: &[Part]) -> Vec<u8> {
     b
 }
 fn read(b: &[u8]) -> Option<Vec<Part>> {
+    if let Some(f) = BLOOD_VALIDATE.get() {
+        if unsafe { f(b.as_ptr(), b.len()) } < 0 {
+            return None;
+        }
+    }
     let mut b = b.strip_prefix(MAGIC)?;
     let mut l = vec![];
     while !b.is_empty() {

@@ -1,0 +1,353 @@
+// Pure-Blood port of core/src/near.rs mgt2 codec, merge, and differs logic.
+
+priv struct NearPart {
+    pub sum: u32
+    pub kind: u8
+    pub items: Vec<u32>
+}
+
+priv fn near_rd32(b: [u8], o: u64) -> u32 {
+    b[o].to_u32()
+        | (b[o + 1].to_u32() << 8)
+        | (b[o + 2].to_u32() << 16)
+        | (b[o + 3].to_u32() << 24)
+}
+
+priv fn near_wr32(mut out: [u8], o: u64, v: u32) {
+    out[o] = (v & 0xff).to_u8()
+    out[o + 1] = ((v >> 8) & 0xff).to_u8()
+    out[o + 2] = ((v >> 16) & 0xff).to_u8()
+    out[o + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn near_has_magic(b: [u8]) -> bool {
+    b.len() >= 4 && b[0] == 109 && b[1] == 103 && b[2] == 116 && b[3] == 50
+}
+
+priv fn near_parse(b: [u8]) -> Option<Vec<NearPart>> {
+    if (!near_has_magic(b)) {
+        return .None
+    }
+    let parts: Vec<NearPart> = []
+    let pos: u64 = 4
+    while (pos < b.len()) {
+        if (b.len() - pos < 8) {
+            return .None
+        }
+        let sum = near_rd32(b, pos)
+        let meta = near_rd32(b, pos + 4)
+        let kind = ((meta >> 24) & 0xff).to_u8()
+        let n = (meta & 0x00ffffff).to_u64()
+        pos = pos + 8
+        if (kind > 1 || n > 65536 || b.len() - pos < n * 3) {
+            return .None
+        }
+        let items: Vec<u32> = []
+        for i in 0..n {
+            let p = pos + i * 3
+            let idx = b[p].to_u32() | (b[p + 1].to_u32() << 8)
+            let age = b[p + 2].to_u32()
+            items.push((idx << 8) | age)
+        }
+        pos = pos + n * 3
+        parts.push(NearPart { sum, kind, items })
+    }
+    .Some(parts)
+}
+
+priv fn near_sift_u32(mut v: Vec<u32>, start: u64, end: u64) {
+    let root = start
+    loop {
+        let child = root * 2 + 1
+        if (child >= end) {
+            break
+        }
+        let swap = root
+        if (v[swap] < v[child]) {
+            swap = child
+        }
+        if (child + 1 < end && v[swap] < v[child + 1]) {
+            swap = child + 1
+        }
+        if (swap == root) {
+            break
+        }
+        let tmp = v[root]
+        v[root] = v[swap]
+        v[swap] = tmp
+        root = swap
+    }
+}
+
+priv fn near_sort_u32(mut v: Vec<u32>) {
+    let n = v.len()
+    if (n <= 1) {
+        return
+    }
+    let i = n / 2
+    while (i > 0) {
+        i = i - 1
+        near_sift_u32(mut v, i, n)
+    }
+    let end = n
+    while (end > 1) {
+        end = end - 1
+        let tmp = v[0]
+        v[0] = v[end]
+        v[end] = tmp
+        near_sift_u32(mut v, 0, end)
+    }
+}
+
+priv fn near_sift_u64(mut v: Vec<u64>, start: u64, end: u64) {
+    let root = start
+    loop {
+        let child = root * 2 + 1
+        if (child >= end) {
+            break
+        }
+        let swap = root
+        if (v[swap] < v[child]) {
+            swap = child
+        }
+        if (child + 1 < end && v[swap] < v[child + 1]) {
+            swap = child + 1
+        }
+        if (swap == root) {
+            break
+        }
+        let tmp = v[root]
+        v[root] = v[swap]
+        v[swap] = tmp
+        root = swap
+    }
+}
+
+priv fn near_sort_u64(mut v: Vec<u64>) {
+    let n = v.len()
+    if (n <= 1) {
+        return
+    }
+    let i = n / 2
+    while (i > 0) {
+        i = i - 1
+        near_sift_u64(mut v, i, n)
+    }
+    let end = n
+    while (end > 1) {
+        end = end - 1
+        let tmp = v[0]
+        v[0] = v[end]
+        v[end] = tmp
+        near_sift_u64(mut v, 0, end)
+    }
+}
+
+priv fn near_contains_u32(sorted: [u32], x: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        let v = sorted[mid]
+        if (v == x) {
+            return true
+        } else if (v < x) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn near_flatten_dedup(parts: Vec<NearPart>) -> Vec<u64> {
+    let raw: Vec<u64> = []
+    for pi in 0..parts.len() {
+        let sum_hi = parts[pi].sum.to_u64() << 32
+        let kind_hi = parts[pi].kind.to_u64() << 24
+        for ii in 0..parts[pi].items.len() {
+            raw.push(sum_hi | kind_hi | parts[pi].items[ii].to_u64())
+        }
+    }
+    near_sort_u64(mut raw)
+    let out: Vec<u64> = []
+    for i in 0..raw.len() {
+        if (i == 0 || raw[i] != raw[i - 1]) {
+            out.push(raw[i])
+        }
+    }
+    out
+}
+
+@export("microdroid_blood_near_validate")
+pub fn microdroid_blood_near_validate(b: [u8]) -> i32 {
+    if (!near_has_magic(b)) {
+        return -1
+    }
+    let pos: u64 = 4
+    let count: i32 = 0
+    while (pos < b.len()) {
+        if (b.len() - pos < 8) {
+            return -1
+        }
+        let meta = near_rd32(b, pos + 4)
+        let kind = (meta >> 24) & 0xff
+        let n = (meta & 0x00ffffff).to_u64()
+        pos = pos + 8
+        if (kind > 1 || n > 65536 || b.len() - pos < n * 3) {
+            return -1
+        }
+        pos = pos + n * 3
+        count = count + 1
+    }
+    count
+}
+
+@export("microdroid_blood_near_differs")
+pub fn microdroid_blood_near_differs(old_b: [u8], new_b: [u8]) -> i32 {
+    let .Some(old_p) = near_parse(old_b) else { return -1 }
+    let .Some(new_p) = near_parse(new_b) else { return -1 }
+    let o = near_flatten_dedup(old_p)
+    let n = near_flatten_dedup(new_p)
+    let oi: u64 = 0
+    let ni: u64 = 0
+    let new_only: u64 = 0
+    while (ni < n.len()) {
+        while (oi < o.len() && o[oi] < n[ni]) {
+            oi = oi + 1
+        }
+        if (oi < o.len() && o[oi] == n[ni]) {
+            oi = oi + 1
+        } else {
+            new_only = new_only + 1
+        }
+        ni = ni + 1
+    }
+    let drop_cnt = if (o.len() > n.len()) { o.len() - n.len() } else { 0 }
+    let diff = if (new_only > drop_cnt) { new_only } else { drop_cnt }
+    if (diff * 8 > n.len()) { 1 } else { 0 }
+}
+
+@export("microdroid_blood_near_merge")
+pub fn microdroid_blood_near_merge(
+    now_b: [u8],
+    old_b: [u8],
+    count: u8,
+    most0: u32,
+    most1: u32,
+    mut out: [u8],
+    mut out_len: u64
+) -> i32 {
+    let .Some(v) = near_parse(now_b) else { return -1 }
+    let .Some(old) = near_parse(old_b) else { return -1 }
+    let cnt_add = count.to_u32()
+
+    for oi in 0..old.len() {
+        let osum = old[oi].sum
+        let okind = old[oi].kind
+        let found: u64 = v.len()
+        for vi in 0..v.len() {
+            if (v[vi].sum == osum && v[vi].kind == okind) {
+                found = vi
+                break
+            }
+        }
+        if (found == v.len()) {
+            let empty: Vec<u32> = []
+            v.push(NearPart { sum: osum, kind: okind, items: empty })
+        }
+        let have: Vec<u32> = []
+        for hi in 0..v[found].items.len() {
+            have.push(v[found].items[hi] >> 8)
+        }
+        near_sort_u32(mut have)
+        for ii in 0..old[oi].items.len() {
+            let it = old[oi].items[ii]
+            let id = it >> 8
+            if (!near_contains_u32(have.view_of(), id)) {
+                let na = (it & 0xff) + cnt_add
+                if (na <= 5) {
+                    v[found].items.push((id << 8) | na)
+                }
+            }
+        }
+    }
+
+    for kind_u in 0..2 {
+        let kind = kind_u.to_u8()
+        let limit = if (kind == 0) { most0.to_u64() } else { most1.to_u64() }
+        let age: u32 = 5
+        loop {
+            let total: u64 = 0
+            for vi in 0..v.len() {
+                if (v[vi].kind == kind) {
+                    total = total + v[vi].items.len()
+                }
+            }
+            if (total <= limit || age == 0) {
+                break
+            }
+            for vi in 0..v.len() {
+                if (v[vi].kind == kind) {
+                    let kept: Vec<u32> = []
+                    for ii in 0..v[vi].items.len() {
+                        let it = v[vi].items[ii]
+                        if ((it & 0xff) < age) {
+                            kept.push(it)
+                        }
+                    }
+                    v[vi].items = kept
+                }
+            }
+            age = age - 1
+        }
+        let left = limit
+        for vi in 0..v.len() {
+            if (v[vi].kind == kind) {
+                if (v[vi].items.len() > left) {
+                    let trimmed: Vec<u32> = []
+                    for ii in 0..left {
+                        trimmed.push(v[vi].items[ii])
+                    }
+                    v[vi].items = trimmed
+                }
+                left = left - v[vi].items.len()
+                let items = v[vi].items.clone()
+                near_sort_u32(mut items)
+                v[vi].items = items
+            }
+        }
+    }
+
+    let needed: u64 = 4
+    for vi in 0..v.len() {
+        if (v[vi].items.len() > 0) {
+            needed = needed + 8 + v[vi].items.len() * 3
+        }
+    }
+    out_len = needed
+    if (out.len() < needed) {
+        return -2
+    }
+    out[0] = 109
+    out[1] = 103
+    out[2] = 116
+    out[3] = 50
+    let wpos: u64 = 4
+    for vi in 0..v.len() {
+        let n = v[vi].items.len()
+        if (n > 0) {
+            near_wr32(mut out, wpos, v[vi].sum)
+            near_wr32(mut out, wpos + 4, n.to_u32() | (v[vi].kind.to_u32() << 24))
+            wpos = wpos + 8
+            for ii in 0..n {
+                let it = v[vi].items[ii]
+                out[wpos] = ((it >> 8) & 0xff).to_u8()
+                out[wpos + 1] = ((it >> 16) & 0xff).to_u8()
+                out[wpos + 2] = (it & 0xff).to_u8()
+                wpos = wpos + 3
+            }
+        }
+    }
+    0
+}
