@@ -1,4 +1,19 @@
 //! Digests, HMAC, AES and a CSPRNG shim, written out from the standards.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub type BloodCryptoCompressFn = unsafe extern "C" fn(u8, *mut u64, usize, *const u8, usize) -> i32;
+
+static BLOOD_COMPRESS: AtomicUsize = AtomicUsize::new(0);
+
+/// Register pure-Blood implementation for MD5/SHA-1/SHA-224/SHA-256/SHA-384/SHA-512 block compression.
+pub fn register_blood(compress_fn: BloodCryptoCompressFn) {
+    BLOOD_COMPRESS.store(compress_fn as usize, Ordering::Release);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_COMPRESS.load(Ordering::Acquire) != 0
+}
+
 #[derive(Clone)]
 pub struct Hash { kind: u8, h: [u64; 8], buf: Vec<u8>, len: u64 }
 pub const MD5: u8 = 1;
@@ -60,6 +75,15 @@ impl Hash {
             let x = std::mem::take(&mut self.buf);
             self.go(&x);
         }
+        let fp = BLOOD_COMPRESS.load(Ordering::Acquire);
+        if fp != 0 && d.len() >= b {
+            let full = (d.len() / b) * b;
+            let f: BloodCryptoCompressFn = unsafe { std::mem::transmute(fp) };
+            let rc = unsafe { f(self.kind, self.h.as_mut_ptr(), 8, d.as_ptr(), full) };
+            if rc == 0 {
+                d = &d[full..];
+            }
+        }
         while d.len() >= b { self.go(&d[..b]); d = &d[b..]; }
         self.buf.extend_from_slice(d);
     }
@@ -78,6 +102,13 @@ impl Hash {
         o
     }
     fn go(&mut self, b: &[u8]) {
+        let fp = BLOOD_COMPRESS.load(Ordering::Acquire);
+        if fp != 0 {
+            let f: BloodCryptoCompressFn = unsafe { std::mem::transmute(fp) };
+            if unsafe { f(self.kind, self.h.as_mut_ptr(), 8, b.as_ptr(), b.len()) } == 0 {
+                return;
+            }
+        }
         match self.kind {
             MD5 => {
                 let t = sines();

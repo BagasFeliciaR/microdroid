@@ -34,6 +34,8 @@ pub extern service CoreFfi {
     fn casing_turn_utf8_core(s: [u8], up: u8, lang: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_casing_turn_utf8"
     fn zone_lookup_core(path: [u8], name: [u8], at: i64, mut out_off: i64, mut out_short: [u8], mut out_short_len: u64) -> i32 = "microdroid_zone_lookup"
     fn inflate_whole_core(src: [u8], most: u64, mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_inflate_whole"
+    fn crypto_hash_core(kind: u8, data: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_crypto_hash"
+    fn crypto_hmac_sha256_core(key: [u8], data: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_crypto_hmac_sha256"
     fn config_default() -> MicrodroidConfig = "microdroid_config_default"
     fn ws_accept_key(key: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_ws_accept_key"
     fn poll_fds(fd1: i32, fd2: i32, want_write: u8, timeout_ns: u64) -> i32 = "microdroid_poll_fds"

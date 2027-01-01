@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 14" {
+test "abi version is 15" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 14)
+        assert(CoreFfi.abi_version() == 15)
     }
 }
 
@@ -695,5 +695,50 @@ test "inflate_whole_via_core_uses_blood_hook" {
         assert(decode_err(out, out_len) == "hello from rust core calling blood std.compress.deflate.inflate_raw!")
         let rc_cap = CoreFfi.inflate_whole_core(comp.view_of(), 8, mut out, mut out_len)
         assert(rc_cap != 0)
+    }
+}
+
+priv fn bytes_to_hex(buf: [u8], n: u64) -> str {
+    let lut = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    for i in 0..n {
+        let b = buf[i].to_u64()
+        out.push_byte(lut[b >> 4])
+        out.push_byte(lut[b & 15])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "hex-err"
+    }
+}
+
+test "crypto_hashes_and_hmac_via_core_use_blood_hook" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let abc = std.bytes.of_str("abc")
+        let out = Vec.filled<u8>(64, 0)
+        let out_len: u64 = 0
+
+        assert(CoreFfi.crypto_hash_core(1, abc.view_of(), mut out, mut out_len) == 0 && out_len == 16)
+        assert(bytes_to_hex(out.view_of(), out_len) == "900150983cd24fb0d6963f7d28e17f72")
+
+        assert(CoreFfi.crypto_hash_core(2, abc.view_of(), mut out, mut out_len) == 0 && out_len == 20)
+        assert(bytes_to_hex(out.view_of(), out_len) == "a9993e364706816aba3e25717850c26c9cd0d89d")
+
+        assert(CoreFfi.crypto_hash_core(3, abc.view_of(), mut out, mut out_len) == 0 && out_len == 28)
+        assert(bytes_to_hex(out.view_of(), out_len) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7")
+
+        assert(CoreFfi.crypto_hash_core(4, abc.view_of(), mut out, mut out_len) == 0 && out_len == 32)
+        assert(bytes_to_hex(out.view_of(), out_len) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        assert(CoreFfi.crypto_hash_core(5, abc.view_of(), mut out, mut out_len) == 0 && out_len == 48)
+        assert(bytes_to_hex(out.view_of(), 16) == "cb00753f45a35e8bb5a03d699ac65007")
+
+        assert(CoreFfi.crypto_hash_core(6, abc.view_of(), mut out, mut out_len) == 0 && out_len == 64)
+        assert(bytes_to_hex(out.view_of(), 16) == "ddaf35a193617abacc417349ae204131")
+
+        let key = std.bytes.of_str("Jefe")
+        let msg = std.bytes.of_str("what do ya want for nothing?")
+        assert(CoreFfi.crypto_hmac_sha256_core(key.view_of(), msg.view_of(), mut out, mut out_len) == 0 && out_len == 32)
+        assert(bytes_to_hex(out.view_of(), out_len) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
     }
 }
