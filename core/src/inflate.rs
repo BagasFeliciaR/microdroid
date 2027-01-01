@@ -185,8 +185,61 @@ pub fn inflate(src: &[u8], mut give: impl FnMut(&[u8], usize) -> bool) -> Option
     let _ = (o, from);
     Some(all)
 }
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub type BloodInflateWholeFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    u64,
+    *mut u8,
+    usize,
+    *mut usize,
+) -> i32;
+
+static BLOOD_WHOLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Register pure-Blood implementation for whole-buffer raw DEFLATE decompression.
+pub fn register_blood(whole_fn: BloodInflateWholeFn) {
+    BLOOD_WHOLE.store(whole_fn as usize, Ordering::Release);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_WHOLE.load(Ordering::Acquire) != 0
+}
+
 /// All of it. None if it is damaged or has more than `most` bytes
 pub fn whole(src: &[u8], most: usize) -> Option<Vec<u8>> {
+    let fp = BLOOD_WHOLE.load(Ordering::Acquire);
+    if fp != 0 {
+        crate::mem::all(src);
+        let f: BloodInflateWholeFn = unsafe { std::mem::transmute(fp) };
+        let mut cap = most.min(4 << 20);
+        loop {
+            let mut v = Vec::new();
+            v.try_reserve_exact(cap).ok()?;
+            v.resize(cap, 0);
+            let mut out_len = 0usize;
+            let rc = unsafe {
+                f(
+                    src.as_ptr(),
+                    src.len(),
+                    most as u64,
+                    v.as_mut_ptr(),
+                    v.len(),
+                    &mut out_len,
+                )
+            };
+            if rc == -2 && out_len > cap && out_len <= most {
+                cap = out_len;
+                continue;
+            }
+            if rc == 0 && out_len <= v.len() {
+                v.truncate(out_len);
+                return Some(v);
+            }
+            return None;
+        }
+    }
     let mut v = Vec::new();
     v.try_reserve_exact(most.min(src.len().saturating_mul(1032))).ok()?;
     inflate(src, |b, _| { let fits = v.len() + b.len() <= most; if fits { v.extend_from_slice(b); } fits })?;

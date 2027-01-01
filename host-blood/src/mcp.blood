@@ -254,7 +254,7 @@ pub fn mcp_handle_static_json(line: str) -> Option<str> {
         return .None
     }
     if (m == "initialize") {
-        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"microdroid\",\"version\":\"0.13.0\"}}"
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"microdroid\",\"version\":\"0.14.0\"}}"
         return .Some(mcp_reply(id_raw, res))
     }
     if (m == "ping") {
@@ -457,6 +457,24 @@ priv fn mcp_dispatch_tool(m: MachineHandle, name: str, args: std.json.Cursor) ->
             return (mcp_text_result("ui dump failed: $xml", true), .None)
         }
         let .Some(hit) = mcp_find_ui_node_center(xml, query, target_idx) else {
+            if (xml.contains("package=\"id.tinydroid.home\"")) {
+                let qlow = mcp_ascii_lower(query.trim())
+                let cmp = if (qlow == "settings") {
+                    "id.tinydroid.home/.Settings"
+                } else if (qlow == "files") {
+                    "id.tinydroid.home/.Files"
+                } else {
+                    ""
+                }
+                if (!cmp.is_empty()) {
+                    let am_out = Vec.filled<u8>(4096, 0)
+                    let am_len: u64 = 0
+                    let _am_rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str("am start -n $cmp"), 5000, mut am_out, mut am_len)
+                    mcp_step_ms(m, 400)
+                    let rel = mcp_poll_relaunch(m)
+                    return (mcp_text_result("opened '$query' from Home launcher ($cmp)", false), rel)
+                }
+            }
             return (mcp_text_result("no UI node matching '$query' (index=$target_idx)", true), .None)
         }
         CoreFfi.machine_touch(m, 0, hit.x.to_f32(), hit.y.to_f32())

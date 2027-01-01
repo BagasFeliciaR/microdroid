@@ -229,6 +229,25 @@ priv fn daemon_dispatch(
             return (.None, false)
         }
         let .Some(hit) = mcp_find_ui_node_center(xml, query, target_idx) else {
+            if (xml.contains("package=\"id.tinydroid.home\"")) {
+                let qlow = mcp_ascii_lower(query.trim())
+                let cmp = if (qlow == "settings") {
+                    "id.tinydroid.home/.Settings"
+                } else if (qlow == "files") {
+                    "id.tinydroid.home/.Files"
+                } else {
+                    ""
+                }
+                if (!cmp.is_empty()) {
+                    let am_out = Vec.filled<u8>(4096, 0)
+                    let am_len: u64 = 0
+                    let _am_rc = CoreFfi.machine_adb_cmd(m, std.bytes.of_str("am start -n $cmp"), 5000, mut am_out, mut am_len)
+                    mcp_step_ms(m, 400)
+                    let rel = mcp_poll_relaunch(m)
+                    daemon_reply_text(conn, "opened '$query' from Home launcher ($cmp)")
+                    return (rel, false)
+                }
+            }
             daemon_reply_err(conn, "no UI node matching '$query' (index=$target_idx)")
             return (.None, false)
         }

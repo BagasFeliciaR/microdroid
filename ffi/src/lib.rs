@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    13
+    14
 }
 
 #[cfg(not(test))]
@@ -1801,6 +1801,14 @@ extern "C" {
         out_cap: usize,
         out_len: *mut usize,
     ) -> i32;
+    fn microdroid_blood_inflate_whole(
+        src_ptr: *const u8,
+        src_len: usize,
+        most: u64,
+        out_ptr: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32;
 }
 
 #[no_mangle]
@@ -1822,17 +1830,53 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
             microdroid_blood_zone_rules,
             microdroid_blood_zone_near,
         );
+        tinydroid_core::inflate::register_blood(microdroid_blood_inflate_whole);
         u8::from(
             tinydroid_core::certs::blood_active()
                 && tinydroid_core::lang::blood_active()
                 && tinydroid_core::casing::blood_active()
-                && tinydroid_core::zone::blood_active(),
+                && tinydroid_core::zone::blood_active()
+                && tinydroid_core::inflate::blood_active(),
         )
     }
     #[cfg(test)]
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_inflate_whole(
+    src_ptr: *const u8,
+    src_len: usize,
+    most: u64,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if src_len > 0 && src_ptr.is_null() {
+        return -1;
+    }
+    let src = if src_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(src_ptr, src_len) }
+    };
+    let Some(res) = tinydroid_core::inflate::whole(src, most as usize) else {
+        return -1;
+    };
+    if !out_len.is_null() {
+        unsafe { *out_len = res.len() };
+    }
+    if res.len() > out_cap {
+        return -2;
+    }
+    if !out_buf.is_null() && !res.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(res.as_ptr(), out_buf, res.len());
+        }
+    }
+    0
 }
 
 #[no_mangle]
@@ -3296,8 +3340,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_13() {
-        assert_eq!(microdroid_abi_version(), 13);
+    fn abi_version_is_14() {
+        assert_eq!(microdroid_abi_version(), 14);
     }
 
     #[test]

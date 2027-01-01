@@ -1,0 +1,39 @@
+// Pure-Blood port of `core/src/inflate.rs::whole`:
+// raw DEFLATE decompression backed by `std.compress.deflate.inflate_raw`.
+// Exported back into `tinydroid-core` via `@export` C ABI hook (Strangler Fig Slice 10).
+
+priv fn inflate_raw_blood(src: [u8], most: u64) -> Option<Vec<u8>> {
+    let res = std.compress.deflate.inflate_raw(src, most) catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => return .None
+    }
+    if (res.len() > most) {
+        return .None
+    }
+    .Some(res)
+}
+
+@export("microdroid_blood_inflate_whole")
+pub fn microdroid_blood_inflate_whole(
+    src: [u8],
+    most: u64,
+    mut out: [u8],
+    mut out_len: u64
+) -> i32 {
+    let .Some(res) = inflate_raw_blood(src, most) else {
+        out_len = 0
+        return -1
+    }
+    out_len = res.len()
+    if (res.len() > out.len()) {
+        return -2
+    }
+    for i in 0..res.len() {
+        out[i] = res[i]
+    }
+    0
+}
