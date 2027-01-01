@@ -1,6 +1,6 @@
-// Pure-Blood port of `core/src/zip.rs`:
+// ZIP EOCD scanner, Central Directory FNV-1a index, and entry lookup
 // ZIP EOCD scan, Central Directory FNV-1a index builder, and entry lookup.
-// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 13).
+// Exported via `@export` C ABI hooks.
 
 @overflow(wrap)
 priv fn zip_mul32(a: u32, b: u32) -> u32 {

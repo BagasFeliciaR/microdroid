@@ -1,4 +1,4 @@
-// Pure-Blood headless CLI control daemon (`--daemon [PORT]`) and one-shot client (`microdroid ctl`).
+// Headless CLI control daemon (`--daemon [PORT]`) and one-shot client (`microdroid ctl`).
 // Reuses `mcp.blood` helpers so humans, bash scripts, and agents share the exact same automation core.
 
 pub fn ctl_help_text() -> str {

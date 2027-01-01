@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    20
+    21
 }
 
 #[cfg(not(test))]
@@ -1870,6 +1870,18 @@ extern "C" {
         out_cap: usize,
         out_len: *mut usize,
     ) -> i32;
+    fn microdroid_blood_wav_blocks(
+        kind: u32,
+        bits: u32,
+        ch: u32,
+        d_ptr: *const u8,
+        d_len: usize,
+        coef_ptr: *const i32,
+        coef_len: usize,
+        out_ptr: *mut i16,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32;
 }
 
 #[no_mangle]
@@ -1913,6 +1925,7 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
             microdroid_blood_near_differs,
             microdroid_blood_near_merge,
         );
+        tinydroid_core::sound::wav::register_blood(microdroid_blood_wav_blocks);
         u8::from(
             tinydroid_core::certs::blood_active()
                 && tinydroid_core::lang::blood_active()
@@ -1925,13 +1938,55 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
                 && tinydroid_core::watch::blood_canon_active()
                 && tinydroid_core::links::blood_active()
                 && tinydroid_core::robot::blood_active()
-                && tinydroid_core::near::blood_active(),
+                && tinydroid_core::near::blood_active()
+                && tinydroid_core::sound::wav::blood_active(),
         )
     }
     #[cfg(test)]
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_wav_decode(
+    data_ptr: *const u8,
+    data_len: usize,
+    out_rate: *mut u32,
+    out_ch: *mut u32,
+    out_samples: *mut i16,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if data_len > 0 && data_ptr.is_null() {
+        return -1;
+    }
+    let data = if data_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
+    };
+    let Some((info, samples)) = tinydroid_core::sound::wav::decode_wav(data) else {
+        return -1;
+    };
+    if !out_rate.is_null() {
+        unsafe { *out_rate = info.rate };
+    }
+    if !out_ch.is_null() {
+        unsafe { *out_ch = info.ch };
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = samples.len() };
+    }
+    if samples.len() > out_cap {
+        return -2;
+    }
+    if !out_samples.is_null() && !samples.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(samples.as_ptr(), out_samples, samples.len());
+        }
+    }
+    0
 }
 
 #[no_mangle]
@@ -3742,8 +3797,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_20() {
-        assert_eq!(microdroid_abi_version(), 20);
+    fn abi_version_is_21() {
+        assert_eq!(microdroid_abi_version(), 21);
     }
 
     #[test]

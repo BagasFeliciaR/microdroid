@@ -1,5 +1,38 @@
 //! WAVE files: samples as they are, and the two kinds of ADPCM.
+use std::sync::OnceLock;
 use super::*;
+
+pub type BloodWavBlocksFn = unsafe extern "C" fn(
+    u32,
+    u32,
+    u32,
+    *const u8,
+    usize,
+    *const i32,
+    usize,
+    *mut i16,
+    usize,
+    *mut usize,
+) -> i32;
+
+static BLOOD_BLOCKS: OnceLock<BloodWavBlocksFn> = OnceLock::new();
+
+pub fn register_blood(f: BloodWavBlocksFn) {
+    let _ = BLOOD_BLOCKS.set(f);
+}
+
+pub fn blood_active() -> bool {
+    BLOOD_BLOCKS.get().is_some()
+}
+
+pub fn decode_wav(mut data: &[u8]) -> Option<(Info, Vec<i16>)> {
+    let len = data.len() as u64;
+    let mut w = Wav::open(&mut data, len)?;
+    let info = w.info();
+    let mut out = Vec::new();
+    while w.next(&mut data, &mut out) {}
+    Some((info, out))
+}
 
 const STEPS: [i32; 89] = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767];
 const MOVES: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
@@ -54,6 +87,51 @@ impl Wav {
         Some(Wav { i: Info { rate, ch, frames, bits: if per > 1 { 16 } else { bits }, mime: "audio/raw" }, kind, block, per, from, end, at: from, skip: 0, coef })
     }
     fn blocks(&self, d: &[u8], out: &mut Vec<i16>) {
+        if let Some(f) = BLOOD_BLOCKS.get() {
+            let coef_flat: Vec<i32> = if self.kind == 2 {
+                self.coef.iter().flat_map(|&(a, b)| [a, b]).collect()
+            } else {
+                Vec::new()
+            };
+            let cap = d.len() * 2 + self.i.ch as usize * 2 + 16;
+            let mut tmp = vec![0i16; cap];
+            let mut out_len = 0usize;
+            let mut rc = unsafe {
+                f(
+                    self.kind,
+                    self.i.bits,
+                    self.i.ch,
+                    d.as_ptr(),
+                    d.len(),
+                    coef_flat.as_ptr(),
+                    coef_flat.len(),
+                    tmp.as_mut_ptr(),
+                    tmp.len(),
+                    &mut out_len,
+                )
+            };
+            if rc == -2 && out_len > tmp.len() {
+                tmp.resize(out_len, 0);
+                rc = unsafe {
+                    f(
+                        self.kind,
+                        self.i.bits,
+                        self.i.ch,
+                        d.as_ptr(),
+                        d.len(),
+                        coef_flat.as_ptr(),
+                        coef_flat.len(),
+                        tmp.as_mut_ptr(),
+                        tmp.len(),
+                        &mut out_len,
+                    )
+                };
+            }
+            if rc == 0 {
+                out.extend_from_slice(&tmp[..out_len]);
+                return;
+            }
+        }
         let n = self.i.ch as usize;
         match (self.kind, self.i.bits) {
             (1, 8) => out.extend(d.iter().map(|b| (*b as i16 - 128) << 8)),

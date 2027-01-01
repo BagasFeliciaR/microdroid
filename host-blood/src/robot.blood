@@ -1,4 +1,4 @@
-// Pure-Blood port of core/src/robot.rs::flag (Android binary XML android:debuggable parser).
+// Android binary XML (AXML) android:debuggable flag parser.
 
 priv fn robot_w16(m: [u8], o: u64) -> Option<u64> {
     if (o > m.len() || m.len() - o < 2) {

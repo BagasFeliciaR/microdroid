@@ -1,4 +1,4 @@
-// Pure-Blood RFC 3174 SHA-1, RFC 4648 Base64, and RFC 6455 WebSocket accept key
+// RFC 3174 SHA-1, RFC 4648 Base64, and RFC 6455 WebSocket accept key
 
 @overflow(wrap)
 priv fn add32(a: u32, b: u32) -> u32 {
@@ -131,7 +131,7 @@ pub fn ws_accept_key_blood(key: str) -> str {
     base64_encode(digest.view_of())
 }
 
-// --- Pure-Blood multi-block hash compression for `core/src/crypto.rs` (Slice 11) ---
+// --- Multi-block hash compression (MD5, SHA-1, SHA-224/256/384/512) ---
 // kind: 1=MD5, 2=SHA1, 3=SHA224, 4=SHA256, 5=SHA384, 6=SHA512
 
 @overflow(wrap)
@@ -438,7 +438,7 @@ pub fn microdroid_blood_crypto_compress(kind: u8, mut h: [u64], blocks: [u8]) ->
     -1
 }
 
-// --- Pure-Blood AES-128/192/256 + CTR + AES-GCM for `core/src/crypto.rs` (Slice 12) ---
+// --- AES-128/192/256 block cipher, CTR, and AES-GCM ---
 
 priv fn aes_gmul(a: u8, b: u8) -> u8 {
     let aa = a.to_u32()

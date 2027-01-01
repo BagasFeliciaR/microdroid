@@ -1,6 +1,6 @@
-// Pure-Blood port of `core/src/lang.rs`:
+// Locale message lookup, plural form selection, and template formatting
 // translation lookup (`seek`), plural rule matcher (`form`), and placeholder formatter (`fill`).
-// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 7).
+// Exported via `@export` C ABI hooks.
 
 priv fn lang_bytes_eq(a: [u8], a_start: u64, a_len: u64, b: [u8]) -> bool {
     if (a_len != b.len()) {

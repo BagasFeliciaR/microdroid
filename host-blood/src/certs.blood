@@ -1,6 +1,6 @@
-// Pure-Blood port of `core/src/certs.rs`:
+// APK Signature Scheme v2/v3 block and PKCS#7 DER certificate parser
 // APK Signature Scheme v2/v3 (`APK Sig Block 42`) and v1 PKCS #7 DER certificate parser.
-// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 6).
+// Exported via `@export` C ABI hooks.
 
 pub struct SigBlockResult {
     pub scheme: u32

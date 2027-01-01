@@ -599,6 +599,9 @@ mod tests {
 
     #[test]
     fn ffdec_opens_h264_and_hevc() {
+        if !available() {
+            return;
+        }
         let mut h264 = FfDecoder::open(false).expect("H.264 libavcodec.so.63 open failed");
         h264.flush();
         h264.drain();
@@ -612,6 +615,9 @@ mod tests {
 
     #[test]
     fn ffdec_drain_and_flush_never_block() {
+        if !available() {
+            return;
+        }
         let mut d = FfDecoder::open(false).expect("H.264 libavcodec.so.63 open failed");
         let t0 = std::time::Instant::now();
         d.drain();

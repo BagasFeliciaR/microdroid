@@ -45,6 +45,7 @@ pub extern service CoreFfi {
     fn near_validate_core(b: [u8]) -> i32 = "microdroid_near_validate"
     fn near_differs_core(old_b: [u8], new_b: [u8]) -> i32 = "microdroid_near_differs"
     fn near_merge_core(now_b: [u8], old_b: [u8], count: u8, most0: u32, most1: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_near_merge"
+    fn wav_decode_core(data: [u8], mut out_rate: u32, mut out_ch: u32, mut out_samples: [i16], mut out_len: u64) -> i32 = "microdroid_wav_decode"
     fn config_default() -> MicrodroidConfig = "microdroid_config_default"
     fn ws_accept_key(key: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "microdroid_ws_accept_key"
     fn poll_fds(fd1: i32, fd2: i32, want_write: u8, timeout_ns: u64) -> i32 = "microdroid_poll_fds"

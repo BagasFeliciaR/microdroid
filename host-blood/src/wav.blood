@@ -1,0 +1,283 @@
+// WAV audio block decoder (PCM 8/16/24/32, IEEE float 32/64, u-law, A-law, IMA ADPCM, MS ADPCM).
+
+priv fn wav_step(i: u64) -> i32 {
+    let t: Vec<i32> = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+        2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845,
+        8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086,
+        29794, 32767
+    ]
+    if (i < t.len()) { t[i] } else { 32767 }
+}
+
+priv fn wav_move(i: u64) -> i32 {
+    if (i < 4) { -1 } else if (i == 4) { 2 } else if (i == 5) { 4 } else if (i == 6) { 6 } else { 8 }
+}
+
+priv fn wav_adapt(i: u64) -> i32 {
+    let t: Vec<i32> = [
+        230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230
+    ]
+    if (i < t.len()) { t[i] } else { 230 }
+}
+
+priv fn wav_clamp16(v: i32) -> i16 {
+    if (v < -32768) {
+        -32768
+    } else if (v > 32767) {
+        32767
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn wav_le16_i32(d: [u8], o: u64) -> i32 {
+    if (o + 1 >= d.len()) {
+        return 0
+    }
+    let u = d[o].to_u32() | (d[o + 1].to_u32() << 8)
+    if ((u & 0x8000) != 0) {
+        (u | 0xffff0000).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+priv fn wav_le32_u32(d: [u8], o: u64) -> u32 {
+    d[o].to_u32()
+        | (d[o + 1].to_u32() << 8)
+        | (d[o + 2].to_u32() << 16)
+        | (d[o + 3].to_u32() << 24)
+}
+
+priv fn wav_le64_u64(d: [u8], o: u64) -> u64 {
+    let lo = wav_le32_u32(d, o).to_u64()
+    let hi = wav_le32_u32(d, o + 4).to_u64()
+    lo | (hi << 32)
+}
+
+// Bit-exact equivalent of (v * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16
+priv fn wav_f32_bits_to_i16(u: u32) -> i16 {
+    let sign = (u >> 31) != 0
+    let exp = ((u >> 23) & 0xff).to_i32()
+    let frac = u & 0x007fffff
+    if (exp == 0xff) {
+        if (frac != 0) {
+            return 0
+        }
+        return if (sign) { -32768 } else { 32767 }
+    }
+    if (exp == 0) {
+        return 0
+    }
+    // value = (1 << 23 | frac) * 2^(exp - 127 - 23 + 15) = mant * 2^(exp - 135)
+    let mant = (frac | 0x00800000).to_u64()
+    let shift = 135 - exp
+    if (shift <= 0) {
+        return if (sign) { -32768 } else { 32767 }
+    }
+    if (shift > 24) {
+        return 0
+    }
+    let sh = shift.to_u64()
+    let q = mant >> sh
+    let rem = mant & ((1 << sh) - 1)
+    let half = 1 << (sh - 1)
+    let rounded = if (rem > half || (rem == half && (q & 1) != 0)) { q + 1 } else { q }
+    let mag = if (rounded > 32768) { 32768 } else { rounded.to_i32() }
+    wav_clamp16(if (sign) { -mag } else { mag })
+}
+
+priv fn wav_f64_bits_to_i16(u: u64) -> i16 {
+    let sign = (u >> 63) != 0
+    let exp = ((u >> 52) & 0x7ff).to_i32()
+    let frac = u & 0x000fffffffffffff
+    if (exp == 0x7ff) {
+        if (frac != 0) {
+            return 0
+        }
+        return if (sign) { -32768 } else { 32767 }
+    }
+    if (exp == 0) {
+        return 0
+    }
+    // value = (1 << 52 | frac) * 2^(exp - 1023 - 52 + 15) = mant * 2^(exp - 1060)
+    let mant = frac | 0x0010000000000000
+    let shift = 1060 - exp
+    if (shift <= 0) {
+        return if (sign) { -32768 } else { 32767 }
+    }
+    if (shift > 53) {
+        return 0
+    }
+    let sh = shift.to_u64()
+    let q = mant >> sh
+    let rem = mant & ((1 << sh) - 1)
+    let half = 1 << (sh - 1)
+    let rounded = if (rem > half || (rem == half && (q & 1) != 0)) { q + 1 } else { q }
+    let mag = if (rounded > 32768) { 32768 } else { rounded.to_i32() }
+    wav_clamp16(if (sign) { -mag } else { mag })
+}
+
+priv fn wav_emit(mut out: [i16], mut w: u64, v: i16) {
+    if (w < out.len()) {
+        out[w] = v
+    }
+    w = w + 1
+}
+
+@export("microdroid_blood_wav_blocks")
+pub fn microdroid_blood_wav_blocks(
+    kind: u32,
+    bits: u32,
+    ch: u32,
+    d: [u8],
+    coef: [i32],
+    mut out: [i16],
+    mut out_len: u64
+) -> i32 {
+    let n = ch.to_u64()
+    let w: u64 = 0
+    if (kind == 1 && bits == 8) {
+        for i in 0..d.len() {
+            wav_emit(mut out, mut w, ((d[i].to_i32() - 128) << 8).to_i16())
+        }
+    } else if (kind == 1 && bits == 16) {
+        let count = d.len() / 2
+        for i in 0..count {
+            let o = i * 2
+            let u = d[o].to_u32() | (d[o + 1].to_u32() << 8)
+            wav_emit(mut out, mut w, u.to_i16())
+        }
+    } else if (kind == 1 && bits == 24) {
+        let count = d.len() / 3
+        for i in 0..count {
+            let o = i * 3
+            let u = d[o + 1].to_u32() | (d[o + 2].to_u32() << 8)
+            wav_emit(mut out, mut w, u.to_i16())
+        }
+    } else if (kind == 1) {
+        let count = d.len() / 4
+        for i in 0..count {
+            let o = i * 4
+            let u = d[o + 2].to_u32() | (d[o + 3].to_u32() << 8)
+            wav_emit(mut out, mut w, u.to_i16())
+        }
+    } else if (kind == 3 && bits == 32) {
+        let count = d.len() / 4
+        for i in 0..count {
+            wav_emit(mut out, mut w, wav_f32_bits_to_i16(wav_le32_u32(d, i * 4)))
+        }
+    } else if (kind == 3) {
+        let count = d.len() / 8
+        for i in 0..count {
+            wav_emit(mut out, mut w, wav_f64_bits_to_i16(wav_le64_u64(d, i * 8)))
+        }
+    } else if (kind == 7) {
+        for i in 0..d.len() {
+            let b = d[i] ^ 0xff
+            let v = (((b & 15).to_i32() << 3) | 0x84) << ((b >> 4) & 7).to_i32()
+            let s = if ((b & 128) != 0) { 0x84 - v } else { v - 0x84 }
+            wav_emit(mut out, mut w, s.to_i16())
+        }
+    } else if (kind == 6) {
+        for i in 0..d.len() {
+            let b = d[i] ^ 0x55
+            let e = ((b >> 4) & 7).to_i32()
+            let m = ((b & 15).to_i32() << 4) | 8
+            let v = if (e > 0) { (m | 0x100) << (e - 1) } else { m }
+            let s = if ((b & 128) != 0) { v } else { -v }
+            wav_emit(mut out, mut w, s.to_i16())
+        }
+    } else if (kind == 17) {
+        if (n == 0 || n > 8 || d.len() < 4 * n) {
+            out_len = 0
+            return 0
+        }
+        let preds = Vec.filled<i32>(8, 0)
+        let idxs = Vec.filled<i32>(8, 0)
+        for c in 0..n {
+            preds[c] = wav_le16_i32(d, c * 4)
+            let raw_idx = d[c * 4 + 2].to_i32()
+            idxs[c] = if (raw_idx > 88) { 88 } else { raw_idx }
+            wav_emit(mut out, mut w, preds[c].to_i16())
+        }
+        let stride = 4 * n
+        let pos = stride
+        while (pos < d.len()) {
+            let rem = d.len() - pos
+            let glen = if (rem < stride) { rem } else { stride }
+            let k = if (glen < stride) { (glen / n) * 2 } else { 8 }
+            for i in 0..k {
+                for c in 0..n {
+                    let off = pos + c * 4 + i / 2
+                    let b: u8 = if (off < d.len()) { d[off] } else { 0 }
+                    let v = (if ((i & 1) == 0) { b & 15 } else { b >> 4 }).to_i32()
+                    let s = wav_step(idxs[c].to_u64())
+                    let e = s >> 3
+                    if ((v & 4) != 0) { e = e + s }
+                    if ((v & 2) != 0) { e = e + (s >> 1) }
+                    if ((v & 1) != 0) { e = e + (s >> 2) }
+                    let np = if ((v & 8) != 0) { preds[c] - e } else { preds[c] + e }
+                    preds[c] = if (np < -32768) { -32768 } else if (np > 32767) { 32767 } else { np }
+                    let nx = idxs[c] + wav_move((v & 7).to_u64())
+                    idxs[c] = if (nx < 0) { 0 } else if (nx > 88) { 88 } else { nx }
+                    wav_emit(mut out, mut w, preds[c].to_i16())
+                }
+            }
+            pos = pos + glen
+        }
+    } else {
+        if (n == 0 || n > 8 || d.len() < 7 * n) {
+            out_len = 0
+            return 0
+        }
+        let s0 = Vec.filled<i32>(8, 0)
+        let s1 = Vec.filled<i32>(8, 0)
+        let delta = Vec.filled<i32>(8, 0)
+        let c0 = Vec.filled<i32>(8, 256)
+        let c1 = Vec.filled<i32>(8, 0)
+        for c in 0..n {
+            s0[c] = wav_le16_i32(d, n * 3 + c * 2)
+            s1[c] = wav_le16_i32(d, n * 5 + c * 2)
+            delta[c] = wav_le16_i32(d, n + c * 2)
+            let ci = d[c].to_u64() * 2
+            if (ci + 1 < coef.len()) {
+                c0[c] = coef[ci]
+                c1[c] = coef[ci + 1]
+            } else {
+                c0[c] = 256
+                c1[c] = 0
+            }
+        }
+        for c in 0..n {
+            wav_emit(mut out, mut w, s1[c].to_i16())
+        }
+        for c in 0..n {
+            wav_emit(mut out, mut w, s0[c].to_i16())
+        }
+        let cur_c: u64 = 0
+        for pos in (7 * n)..d.len() {
+            let b = d[pos]
+            for nib in 0..2 {
+                let v = (if (nib == 0) { b >> 4 } else { b & 15 }).to_i32()
+                let e = (v << 28) >> 28
+                let raw = ((s0[cur_c] * c0[cur_c] + s1[cur_c] * c1[cur_c]) >> 8) + e * delta[cur_c]
+                let p = if (raw < -32768) { -32768 } else if (raw > 32767) { 32767 } else { raw }
+                let nd = (wav_adapt(v.to_u64()) * delta[cur_c]) >> 8
+                s1[cur_c] = s0[cur_c]
+                s0[cur_c] = p
+                delta[cur_c] = if (nd < 16) { 16 } else { nd }
+                wav_emit(mut out, mut w, p.to_i16())
+                cur_c = (cur_c + 1) % n
+            }
+        }
+    }
+    out_len = w
+    if (w > out.len()) {
+        return -2
+    }
+    0
+}

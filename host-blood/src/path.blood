@@ -1,6 +1,6 @@
-// Pure-Blood port of path normalization & canonicalization:
+// VFS path normalization, storage prefix canonicalization, and symlink inode hashing
 // `vfs::norm`, `watch::canon`, `links::canon`, and `links::stat` inode hash.
-// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 14).
+// Exported via `@export` C ABI hooks.
 
 priv fn path_norm_str(p: str) -> str {
     let parts = p.split("/")

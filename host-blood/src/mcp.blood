@@ -1,4 +1,4 @@
-// Pure-Blood MCP (Model Context Protocol) stdio JSON-RPC 2.0 server for microdroid.
+// MCP (Model Context Protocol) stdio JSON-RPC 2.0 server for microdroid.
 // Runs headless without SDL2/Wayland/Mesa so `cold.rs` compresses RAM to the minimum.
 // Seamlessly handles Event::Open / Event::Home via `exec_mcp_self` while inheriting stdio.
 
@@ -254,7 +254,7 @@ pub fn mcp_handle_static_json(line: str) -> Option<str> {
         return .None
     }
     if (m == "initialize") {
-        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"microdroid\",\"version\":\"0.20.0\"}}"
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"microdroid\",\"version\":\"0.21.0\"}}"
         return .Some(mcp_reply(id_raw, res))
     }
     if (m == "ping") {

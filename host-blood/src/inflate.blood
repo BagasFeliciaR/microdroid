@@ -1,6 +1,6 @@
-// Pure-Blood port of `core/src/inflate.rs::whole`:
+// Whole-buffer raw DEFLATE decompression (RFC 1951)
 // raw DEFLATE decompression backed by `std.compress.deflate.inflate_raw`.
-// Exported back into `tinydroid-core` via `@export` C ABI hook (Strangler Fig Slice 10).
+// Exported via `@export` C ABI hook.
 
 priv fn inflate_raw_blood(src: [u8], most: u64) -> Option<Vec<u8>> {
     let res = std.compress.deflate.inflate_raw(src, most) catch {

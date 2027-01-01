@@ -1,4 +1,4 @@
-// Pure-Blood port of core/src/near.rs mgt2 codec, merge, and differs logic.
+// mgt2 class/method locality codec, merge, and diff engine.
 
 priv struct NearPart {
     pub sum: u32

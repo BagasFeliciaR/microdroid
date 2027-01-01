@@ -1,6 +1,6 @@
-// Pure-Blood port of `core/src/casing.rs`:
+// Unicode and locale-aware case conversion (tr, az, lt, el, UTF-16 surrogates)
 // Unicode & locale-specific (Turkish, Lithuanian, Greek) case conversion on UTF-16.
-// Exported back into `tinydroid-core` via `@export` C ABI hook (Strangler Fig Slice 8).
+// Exported via `@export` C ABI hook.
 
 @derive(Copy)
 priv struct GreekInfo {

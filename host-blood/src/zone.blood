@@ -1,7 +1,7 @@
-// Pure-Blood port of `core/src/zone.rs`:
+// Android tzdata (TZif) timezone parser and civil date/offset lookup
 // Android `tzdata` binary lookup (`rules`), civil calendar conversion (`date`),
 // and UTC-offset-to-zone mapping (`near`).
-// Exported back into `tinydroid-core` via `@export` C ABI hooks (Strangler Fig Slice 9).
+// Exported via `@export` C ABI hooks.
 
 priv fn zone_div_euclid(a: i64, b: i64) -> i64 {
     let q = a / b

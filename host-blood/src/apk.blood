@@ -1,4 +1,4 @@
-// Pure-Blood ZIP / APK / XAPK / APKM pre-flight inspector (EOCD + ZIP64 + Central Directory)
+// ZIP / APK / XAPK / APKM pre-flight inspector (EOCD + ZIP64 + Central Directory)
 
 pub struct ApkReport {
     pub file_size: u64
