@@ -1,0 +1,127 @@
+// Pure-Blood port of core/src/robot.rs::flag (Android binary XML android:debuggable parser).
+
+priv fn robot_w16(m: [u8], o: u64) -> Option<u64> {
+    if (o > m.len() || m.len() - o < 2) {
+        return .None
+    }
+    .Some(m[o].to_u64() | (m[o + 1].to_u64() << 8))
+}
+
+priv fn robot_w32(m: [u8], o: u64) -> Option<u64> {
+    if (o > m.len() || m.len() - o < 4) {
+        return .None
+    }
+    .Some(
+        m[o].to_u64()
+            | (m[o + 1].to_u64() << 8)
+            | (m[o + 2].to_u64() << 16)
+            | (m[o + 3].to_u64() << 24)
+    )
+}
+
+priv fn robot_is_application(m: [u8], pool: u64, idx: u64) -> Option<bool> {
+    let str_off = robot_w32(m, pool + 20)?
+    let flags = robot_w32(m, pool + 16)?
+    let hdr = robot_w16(m, pool + 2)?
+    if (idx > 0x10000000) {
+        return .None
+    }
+    let entry_off = robot_w32(m, pool + hdr + idx * 4)?
+    let p = pool + str_off + entry_off
+    let wide = (flags & 0x100) == 0
+    let target = std.bytes.of_str("application")
+    if (wide) {
+        let raw_len = robot_w16(m, p)?
+        let n = if (raw_len > 64) { 64 } else { raw_len }
+        if (p + 2 > m.len() || m.len() - (p + 2) < n * 2) {
+            return .None
+        }
+        if (n != 11) {
+            return .Some(false)
+        }
+        for k in 0..11 {
+            let c = robot_w16(m, p + 2 + k * 2)?
+            let b = if (c > 255) { 255 } else { c }
+            if (b != target[k].to_u64()) {
+                return .Some(false)
+            }
+        }
+        return .Some(true)
+    }
+    if (p + 1 >= m.len()) {
+        return .None
+    }
+    let n = m[p + 1].to_u64()
+    if (p + 2 > m.len() || m.len() - (p + 2) < n) {
+        return .None
+    }
+    if (n != 11) {
+        return .Some(false)
+    }
+    for k in 0..11 {
+        if (m[p + 2 + k] != target[k]) {
+            return .Some(false)
+        }
+    }
+    .Some(true)
+}
+
+priv fn robot_axml_debuggable(m: [u8]) -> Option<bool> {
+    if (robot_w16(m, 0)? != 3) {
+        return .None
+    }
+    let at: u64 = robot_w16(m, 2)?
+    let names: u64 = 0
+    let ids_off: u64 = 0
+    let ids_len: u64 = 0
+    loop {
+        let kind_opt = robot_w16(m, at)
+        let size_opt = robot_w32(m, at + 4)
+        let .Some(kind) = kind_opt else { break }
+        let .Some(size) = size_opt else { break }
+        if (size < 8) {
+            return .None
+        }
+        if (kind == 1) {
+            names = at
+        } else if (kind == 0x180) {
+            ids_off = at + 8
+            ids_len = (size - 8) / 4
+        } else if (kind == 0x102) {
+            let name_idx = robot_w32(m, at + 20)?
+            let is_app = robot_is_application(m, names, name_idx)?
+            if (is_app) {
+                let attr_start = robot_w16(m, at + 24)?
+                let each = robot_w16(m, at + 26)?
+                let count = robot_w16(m, at + 28)?
+                let from = at + 16 + attr_start
+                for i in 0..count {
+                    let a = from + i * each
+                    let k = robot_w32(m, a + 4)?
+                    if (k < ids_len) {
+                        let res_id = robot_w32(m, ids_off + k * 4)?
+                        if (res_id == 0x0101000f) {
+                            if (a + 15 >= m.len()) {
+                                return .None
+                            }
+                            let val = robot_w32(m, a + 16)?
+                            return .Some(m[a + 15] == 0x12 && val != 0)
+                        }
+                    }
+                }
+                return .Some(false)
+            }
+        }
+        at = at + size
+    }
+    .Some(false)
+}
+
+@export("microdroid_blood_robot_flag")
+pub fn microdroid_blood_robot_flag(m: [u8]) -> i32 {
+    match robot_axml_debuggable(m) {
+        .Some(true) => 1
+        .Some(false) => 0
+        .None => -1
+    }
+}

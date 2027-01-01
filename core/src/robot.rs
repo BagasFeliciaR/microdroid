@@ -2,9 +2,17 @@
 //! reads what is on the screen only while an app under development is in front (android:debuggable, which released apps do not have), or a page of
 //! Tinydroid itself. Everything that acts for a program comes through here, and there is no option that changes the answer. There is one app in a
 //! process: a question of the system that lies above an app (a permission, an installation, a choice of files) belongs to it.
+use std::sync::OnceLock;
 use crate::dex::{rd16, rd32};
 use crate::machine::Machine;
 use crate::vm::Vm;
+
+pub type BloodFlagFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+static BLOOD_FLAG: OnceLock<BloodFlagFn> = OnceLock::new();
+pub fn register_blood(flag_fn: BloodFlagFn) { let _ = BLOOD_FLAG.set(flag_fn); }
+pub fn blood_active() -> bool { BLOOD_FLAG.get().is_some() }
+pub fn flag_axml(m: &[u8]) -> Option<bool> { flag(m) }
+pub fn apk_debuggable(d: &'static [u8]) -> bool { manifest(d).is_some_and(|m| flag(&m).unwrap_or(false)) }
 
 /// Our own home screen, which has the settings, too: this name in this place, and nothing else that could be there
 const HOME: (&str, &str) = ("id.tinydroid.home", "/system/app/home.apk");
@@ -52,6 +60,13 @@ fn manifest(d: &'static [u8]) -> Option<Vec<u8>> {
 }
 /// android:debuggable of <application>, in the binary form that XML has in an app. None: it is no such file. (A name for the value instead of the value itself is no yes.)
 fn flag(m: &[u8]) -> Option<bool> {
+    if let Some(f) = BLOOD_FLAG.get() {
+        return match unsafe { f(m.as_ptr(), m.len()) } {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        };
+    }
     let (w16, w32) = (|o: usize| m.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize), |o: usize| m.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize));
     if w16(0)? != 3 { return None; }
     let (mut at, mut names, mut ids) = (w16(2)?, 0, (0, 0));

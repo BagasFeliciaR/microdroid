@@ -147,8 +147,13 @@ fn vid(h: i64) -> &'static mut Decoder { unsafe { &mut *(h as usize as *mut Deco
 impl Track {
     /// H.265; some files call it `bvc1`
     fn hevc(&self) -> bool { matches!(&self.codec, b"hvc1" | b"hev1" | b"bvc1") && self.config.len() > 22 }
-    /// Is there a decoder for these pictures? For H.265 only with 8 bits, and colours for every second sample.
-    fn known(&self) -> bool { matches!(&self.codec, b"avc1" | b"avc3") && self.config.len() > 6 || self.hevc() && self.config[16] & 3 == 1 && (self.config[17] | self.config[18]) & 7 == 0 }
+    /// Is there a decoder for these pictures? FFmpeg handles 8/10/12-bit HEVC when available.
+    fn known(&self) -> bool {
+        matches!(&self.codec, b"avc1" | b"avc3") && self.config.len() > 6
+            || self.hevc()
+                && (crate::fw::ffdec::available()
+                    || (self.config[16] & 3 == 1 && (self.config[17] | self.config[18]) & 7 == 0))
+    }
     /// Bytes that hold the length of a unit, and the parameter sets with start codes
     fn sets(&self) -> (usize, Vec<u8>) { if self.hevc() { h265::config(&self.config) } else { h264::config(&self.config) } }
 }

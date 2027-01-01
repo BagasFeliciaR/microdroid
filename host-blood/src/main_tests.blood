@@ -1,8 +1,8 @@
 // Tests for host_blood C ABI v3 bridge, CLI parser, and WebSocket framing
 
-test "abi version is 18" {
+test "abi version is 19" {
     provide { CoreFfi } {
-        assert(CoreFfi.abi_version() == 18)
+        assert(CoreFfi.abi_version() == 19)
     }
 }
 
@@ -802,5 +802,115 @@ test "path_norm_and_canon_via_core_use_blood_hook" {
 
         assert(CoreFfi.path_canon_core(2, std.bytes.of_str("/data/data/a/usr/../usr/libz.so"), mut out, mut out_len) == 0)
         assert(decode_err(out, out_len) == "/data/user/0/a/usr/libz.so")
+    }
+}
+
+priv fn robot_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn robot_test_made(id: u32, kind: u8, v: u32) -> Vec<u8> {
+    let pool: Vec<u8> = []
+    let offsets: Vec<u32> = []
+    let w0 = std.bytes.of_str("debuggable")
+    let w1 = std.bytes.of_str("application")
+    let w2 = std.bytes.of_str("manifest")
+    offsets.push(pool.len().to_u32())
+    pool.push(w0.len().to_u8())
+    pool.push(w0.len().to_u8())
+    for i in 0..w0.len() { pool.push(w0[i]) }
+    pool.push(0)
+    offsets.push(pool.len().to_u32())
+    pool.push(w1.len().to_u8())
+    pool.push(w1.len().to_u8())
+    for i in 0..w1.len() { pool.push(w1[i]) }
+    pool.push(0)
+    offsets.push(pool.len().to_u32())
+    pool.push(w2.len().to_u8())
+    pool.push(w2.len().to_u8())
+    for i in 0..w2.len() { pool.push(w2[i]) }
+    pool.push(0)
+    while (pool.len() % 4 != 0) { pool.push(0) }
+
+    let m: Vec<u8> = []
+    robot_push_u32(mut m, 0x001c0001)
+    robot_push_u32(mut m, (28 + 12 + pool.len()).to_u32())
+    robot_push_u32(mut m, 3)
+    robot_push_u32(mut m, 0)
+    robot_push_u32(mut m, 0x100)
+    robot_push_u32(mut m, 40)
+    robot_push_u32(mut m, 0)
+    for i in 0..offsets.len() { robot_push_u32(mut m, offsets[i]) }
+    for i in 0..pool.len() { m.push(pool[i]) }
+
+    robot_push_u32(mut m, 0x00080180)
+    robot_push_u32(mut m, 12)
+    robot_push_u32(mut m, id)
+
+    // <manifest>
+    robot_push_u32(mut m, 0x00100102)
+    robot_push_u32(mut m, 36)
+    robot_push_u32(mut m, 1)
+    robot_push_u32(mut m, 0xffffffff)
+    robot_push_u32(mut m, 0xffffffff)
+    robot_push_u32(mut m, 2)
+    robot_push_u32(mut m, 0x00140014)
+    robot_push_u32(mut m, 0)
+    robot_push_u32(mut m, 0)
+
+    // <application attr=...>
+    robot_push_u32(mut m, 0x00100102)
+    robot_push_u32(mut m, 56)
+    robot_push_u32(mut m, 1)
+    robot_push_u32(mut m, 0xffffffff)
+    robot_push_u32(mut m, 0xffffffff)
+    robot_push_u32(mut m, 1)
+    robot_push_u32(mut m, 0x00140014)
+    robot_push_u32(mut m, 1)
+    robot_push_u32(mut m, 0)
+    robot_push_u32(mut m, 0xffffffff)
+    robot_push_u32(mut m, 0)
+    robot_push_u32(mut m, 0xffffffff)
+    robot_push_u32(mut m, 8 | (kind.to_u32() << 24))
+    robot_push_u32(mut m, v)
+
+    let all: Vec<u8> = []
+    robot_push_u32(mut all, 0x00080003)
+    robot_push_u32(mut all, (8 + m.len()).to_u32())
+    for i in 0..m.len() { all.push(m[i]) }
+    all
+}
+
+test "robot_axml_flag_and_apk_via_core_use_blood_hook" {
+    provide { CoreFfi } {
+        assert(CoreFfi.register_blood_core() == 1)
+        let m_true = robot_test_made(0x0101000f, 0x12, 0xffffffff)
+        assert(CoreFfi.robot_axml_flag_core(m_true.view_of()) == 1)
+
+        let m_false = robot_test_made(0x0101000f, 0x12, 0)
+        assert(CoreFfi.robot_axml_flag_core(m_false.view_of()) == 0)
+
+        let m_other = robot_test_made(0x01010010, 0x12, 0xffffffff)
+        assert(CoreFfi.robot_axml_flag_core(m_other.view_of()) == 0)
+
+        let m_ref = robot_test_made(0x0101000f, 1, 0x7f010001)
+        assert(CoreFfi.robot_axml_flag_core(m_ref.view_of()) == 0)
+
+        let limit = m_true.len() - 4
+        for n in 0..limit {
+            assert(CoreFfi.robot_axml_flag_core(m_true.slice(0, n)) != 1)
+        }
+        for i in 0..m_true.len() {
+            let orig = m_true[i]
+            m_true[i] = 0xff
+            let _ = CoreFfi.robot_axml_flag_core(m_true.view_of())
+            m_true[i] = orig
+        }
+
+        let dbg = CoreFfi.robot_apk_debuggable_core(std.bytes.of_str("../image/system/app/home.apk"))
+        assert(dbg == 0 || dbg == 1)
     }
 }

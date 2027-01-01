@@ -1726,7 +1726,7 @@ fn base64_encode(d: &[u8]) -> String {
 
 #[no_mangle]
 pub extern "C" fn microdroid_abi_version() -> u32 {
-    18
+    19
 }
 
 #[cfg(not(test))]
@@ -1850,6 +1850,7 @@ extern "C" {
     fn microdroid_blood_watch_canon(p_ptr: *const u8, p_len: usize, out_ptr: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
     fn microdroid_blood_links_canon(p_ptr: *const u8, p_len: usize, out_ptr: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
     fn microdroid_blood_links_ino(p_ptr: *const u8, p_len: usize) -> u64;
+    fn microdroid_blood_robot_flag(m_ptr: *const u8, m_len: usize) -> i32;
 }
 
 #[no_mangle]
@@ -1887,6 +1888,7 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
         tinydroid_core::vfs::register_blood_norm(microdroid_blood_vfs_norm);
         tinydroid_core::watch::register_blood_canon(microdroid_blood_watch_canon);
         tinydroid_core::links::register_blood(microdroid_blood_links_canon, microdroid_blood_links_ino);
+        tinydroid_core::robot::register_blood(microdroid_blood_robot_flag);
         u8::from(
             tinydroid_core::certs::blood_active()
                 && tinydroid_core::lang::blood_active()
@@ -1897,13 +1899,48 @@ pub extern "C" fn microdroid_register_blood_core() -> u8 {
                 && tinydroid_core::zip::blood_active()
                 && tinydroid_core::vfs::blood_norm_active()
                 && tinydroid_core::watch::blood_canon_active()
-                && tinydroid_core::links::blood_active(),
+                && tinydroid_core::links::blood_active()
+                && tinydroid_core::robot::blood_active(),
         )
     }
     #[cfg(test)]
     {
         0
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_robot_axml_flag(m_ptr: *const u8, m_len: usize) -> i32 {
+    if m_len > 0 && m_ptr.is_null() {
+        return -1;
+    }
+    let m = if m_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(m_ptr, m_len) }
+    };
+    match tinydroid_core::robot::flag_axml(m) {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn microdroid_robot_apk_debuggable(
+    path_ptr: *const u8,
+    path_len: usize,
+) -> i32 {
+    let Some(path) = (unsafe { slice_str(path_ptr, path_len) }) else {
+        return -1;
+    };
+    let Ok(data) = std::fs::read(&path) else {
+        return -2;
+    };
+    let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
+    let dbg = tinydroid_core::robot::apk_debuggable(leaked);
+    unsafe { drop(Box::from_raw(leaked as *const [u8] as *mut [u8])) };
+    i32::from(dbg)
 }
 
 #[no_mangle]
@@ -3596,8 +3633,8 @@ mod tests {
     }
 
     #[test]
-    fn abi_version_is_18() {
-        assert_eq!(microdroid_abi_version(), 18);
+    fn abi_version_is_19() {
+        assert_eq!(microdroid_abi_version(), 19);
     }
 
     #[test]

@@ -19,6 +19,8 @@ const AV_CODEC_ID_H264: c_int = 27;
 const AV_CODEC_ID_HEVC: c_int = 172;
 const AV_PIX_FMT_YUV420P: c_int = 0;
 const AV_PIX_FMT_YUVJ420P: c_int = 12;
+const AV_PIX_FMT_YUV420P10LE: c_int = 62;
+const AV_PIX_FMT_YUV420P12LE: c_int = 123;
 const AVCOL_RANGE_JPEG: c_int = 2;
 const AVCOL_SPC_BT709: c_int = 1;
 
@@ -116,6 +118,10 @@ fn api() -> Option<&'static FfApi> {
     .as_ref()
 }
 
+pub fn available() -> bool {
+    api().is_some()
+}
+
 struct RawYuv {
     w: usize,
     h: usize,
@@ -210,9 +216,13 @@ impl WorkerCtx {
                 let space = *((base + FRAME_COLORSPACE_OFF) as *const c_int);
                 let data = &*((base + FRAME_DATA_OFF) as *const [*const u8; 3]);
                 let lines = &*((base + FRAME_LINESIZE_OFF) as *const [c_int; 3]);
+                let fmt_ok = fmt == AV_PIX_FMT_YUV420P
+                    || fmt == AV_PIX_FMT_YUVJ420P
+                    || fmt == AV_PIX_FMT_YUV420P10LE
+                    || fmt == AV_PIX_FMT_YUV420P12LE;
                 if w > 0
                     && h > 0
-                    && (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P)
+                    && fmt_ok
                     && !data[0].is_null()
                     && !data[1].is_null()
                     && !data[2].is_null()
@@ -248,20 +258,44 @@ impl WorkerCtx {
                         buf.resize(total, 0);
                     }
                     let dst = buf.as_mut_ptr();
-                    for r in 0..hu {
-                        std::ptr::copy_nonoverlapping(data[0].add(r * ys), dst.add(r * wu), wu);
-                    }
-                    for r in 0..ch {
-                        std::ptr::copy_nonoverlapping(
-                            data[1].add(r * us),
-                            dst.add(y_len + r * cw),
-                            cw,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            data[2].add(r * vs),
-                            dst.add(y_len + c_len + r * cw),
-                            cw,
-                        );
+                    if fmt == AV_PIX_FMT_YUV420P10LE || fmt == AV_PIX_FMT_YUV420P12LE {
+                        let shift = if fmt == AV_PIX_FMT_YUV420P12LE { 4 } else { 2 };
+                        for r in 0..hu {
+                            let srow = data[0].add(r * ys);
+                            let drow = dst.add(r * wu);
+                            for x in 0..wu {
+                                let v = u16::from_le_bytes([*srow.add(x * 2), *srow.add(x * 2 + 1)]);
+                                *drow.add(x) = (v >> shift).min(255) as u8;
+                            }
+                        }
+                        for r in 0..ch {
+                            let su = data[1].add(r * us);
+                            let sv = data[2].add(r * vs);
+                            let du = dst.add(y_len + r * cw);
+                            let dv = dst.add(y_len + c_len + r * cw);
+                            for x in 0..cw {
+                                let vu = u16::from_le_bytes([*su.add(x * 2), *su.add(x * 2 + 1)]);
+                                let vv = u16::from_le_bytes([*sv.add(x * 2), *sv.add(x * 2 + 1)]);
+                                *du.add(x) = (vu >> shift).min(255) as u8;
+                                *dv.add(x) = (vv >> shift).min(255) as u8;
+                            }
+                        }
+                    } else {
+                        for r in 0..hu {
+                            std::ptr::copy_nonoverlapping(data[0].add(r * ys), dst.add(r * wu), wu);
+                        }
+                        for r in 0..ch {
+                            std::ptr::copy_nonoverlapping(
+                                data[1].add(r * us),
+                                dst.add(y_len + r * cw),
+                                cw,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                data[2].add(r * vs),
+                                dst.add(y_len + c_len + r * cw),
+                                cw,
+                            );
+                        }
                     }
                     let full = fmt == AV_PIX_FMT_YUVJ420P || range == AVCOL_RANGE_JPEG;
                     let bt709 = space == AVCOL_SPC_BT709 || crate::video::wide(wu, hu);

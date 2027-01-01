@@ -33,6 +33,7 @@ const SDL_WINDOWEVENT_RESIZED: u8 = 5;
 const SDL_BUTTON_LEFT: u8 = 1;
 const SDL_BUTTON_RIGHT: u8 = 3;
 const SDL_BUTTON_LMASK: u32 = 1;
+const NAV_BAR_H: i32 = 38;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -109,6 +110,9 @@ struct SdlApi {
     get_renderer_output_size: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int,
     set_render_draw_color: unsafe extern "C" fn(*mut c_void, u8, u8, u8, u8) -> c_int,
     render_clear: unsafe extern "C" fn(*mut c_void) -> c_int,
+    render_fill_rect: unsafe extern "C" fn(*mut c_void, *const SdlRect) -> c_int,
+    render_draw_rect: unsafe extern "C" fn(*mut c_void, *const SdlRect) -> c_int,
+    render_draw_line: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int) -> c_int,
     render_copy:
         unsafe extern "C" fn(*mut c_void, *mut c_void, *const SdlRect, *const SdlRect) -> c_int,
     render_present: unsafe extern "C" fn(*mut c_void),
@@ -166,6 +170,9 @@ impl SdlApi {
                 get_renderer_output_size: load_sym(lib, c"SDL_GetRendererOutputSize")?,
                 set_render_draw_color: load_sym(lib, c"SDL_SetRenderDrawColor")?,
                 render_clear: load_sym(lib, c"SDL_RenderClear")?,
+                render_fill_rect: load_sym(lib, c"SDL_RenderFillRect")?,
+                render_draw_rect: load_sym(lib, c"SDL_RenderDrawRect")?,
+                render_draw_line: load_sym(lib, c"SDL_RenderDrawLine")?,
                 render_copy: load_sym(lib, c"SDL_RenderCopy")?,
                 render_present: load_sym(lib, c"SDL_RenderPresent")?,
                 create_texture: load_sym(lib, c"SDL_CreateTexture")?,
@@ -217,6 +224,8 @@ pub struct NativeWindow {
     tex_h: i32,
     audio_dev: u32,
     fullscreen: bool,
+    hover_btn: Option<usize>,
+    touch_active: bool,
     scratch: Vec<u32>,
     last_mx: i32,
     last_my: i32,
@@ -285,7 +294,7 @@ impl NativeWindow {
                 SDL_WINDOWPOS_CENTERED,
                 SDL_WINDOWPOS_CENTERED,
                 target_w.max(240),
-                target_h,
+                target_h + NAV_BAR_H,
                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI,
             );
             if win.is_null() {
@@ -351,6 +360,8 @@ impl NativeWindow {
                 tex_h: h.max(1),
                 audio_dev,
                 fullscreen: false,
+                hover_btn: None,
+                touch_active: false,
                 scratch: Vec::new(),
                 last_mx: w / 2,
                 last_my: h / 2,
@@ -414,15 +425,115 @@ impl NativeWindow {
         }
     }
 
-    pub fn present(&mut self) {
-        let mut ow = self.tex_w;
-        let mut oh = self.tex_h;
+    fn nav_bar_h(&self) -> i32 {
+        NAV_BAR_H
+    }
+
+    fn draw_nav_bar(&self, ow: i32, oh: i32, bar_h: i32) {
+        let bar_y = oh - bar_h;
         unsafe {
+            (self.api.set_render_draw_color)(self.ren, 0x10, 0x18, 0x29, 0xff);
+            let bg = SdlRect { x: 0, y: bar_y, w: ow, h: bar_h };
+            (self.api.render_fill_rect)(self.ren, &bg);
+            (self.api.set_render_draw_color)(self.ren, 0x26, 0x34, 0x4f, 0xff);
+            (self.api.render_draw_line)(self.ren, 0, bar_y, ow, bar_y);
+
+            let slot_w = ow / 4;
+            for idx in 0..4usize {
+                let sx = idx as i32 * slot_w;
+                let sw = if idx == 3 { ow - sx } else { slot_w };
+                if self.hover_btn == Some(idx) {
+                    (self.api.set_render_draw_color)(self.ren, 0x1e, 0x2d, 0x4a, 0xff);
+                    let hi = SdlRect {
+                        x: sx + 6,
+                        y: bar_y + 4,
+                        w: (sw - 12).max(1),
+                        h: (bar_h - 8).max(1),
+                    };
+                    (self.api.render_fill_rect)(self.ren, &hi);
+                }
+                let cx = sx + sw / 2;
+                let cy = bar_y + bar_h / 2;
+                let r = (bar_h / 5).clamp(5, 9);
+                (self.api.set_render_draw_color)(self.ren, 0xe2, 0xe8, 0xf0, 0xff);
+                match idx {
+                    0 => {
+                        // Back chevron (<)
+                        (self.api.render_draw_line)(self.ren, cx + r / 2, cy - r, cx - r / 2, cy);
+                        (self.api.render_draw_line)(self.ren, cx + r / 2 + 1, cy - r, cx - r / 2 + 1, cy);
+                        (self.api.render_draw_line)(self.ren, cx - r / 2, cy, cx + r / 2, cy + r);
+                        (self.api.render_draw_line)(self.ren, cx - r / 2 + 1, cy, cx + r / 2 + 1, cy + r);
+                    }
+                    1 => {
+                        // Home rounded square outline
+                        let box1 = SdlRect { x: cx - r, y: cy - r, w: r * 2, h: r * 2 };
+                        let box2 = SdlRect { x: cx - r + 1, y: cy - r + 1, w: (r * 2 - 2).max(1), h: (r * 2 - 2).max(1) };
+                        (self.api.render_draw_rect)(self.ren, &box1);
+                        (self.api.render_draw_rect)(self.ren, &box2);
+                    }
+                    2 => {
+                        // Rotate clockwise arrow (↻)
+                        (self.api.render_draw_line)(self.ren, cx - r, cy - r, cx + r - 1, cy - r);
+                        (self.api.render_draw_line)(self.ren, cx - r, cy - r + 1, cx + r - 1, cy - r + 1);
+                        (self.api.render_draw_line)(self.ren, cx - r, cy - r, cx - r, cy + r);
+                        (self.api.render_draw_line)(self.ren, cx - r + 1, cy - r, cx - r + 1, cy + r);
+                        (self.api.render_draw_line)(self.ren, cx - r, cy + r, cx + r, cy + r);
+                        (self.api.render_draw_line)(self.ren, cx - r, cy + r - 1, cx + r, cy + r - 1);
+                        (self.api.render_draw_line)(self.ren, cx + r, cy + 2, cx + r, cy + r);
+                        (self.api.render_draw_line)(self.ren, cx + r - 1, cy + 2, cx + r - 1, cy + r);
+                        // Arrowhead pointing right
+                        (self.api.render_draw_line)(self.ren, cx + r - 3, cy - r - 3, cx + r + 1, cy - r);
+                        (self.api.render_draw_line)(self.ren, cx + r - 3, cy - r - 2, cx + r + 1, cy - r + 1);
+                        (self.api.render_draw_line)(self.ren, cx + r - 3, cy - r + 4, cx + r + 1, cy - r + 1);
+                        (self.api.render_draw_line)(self.ren, cx + r - 3, cy - r + 3, cx + r + 1, cy - r);
+                    }
+                    _ => {
+                        let l = (r / 2 + 1).max(3);
+                        if !self.fullscreen {
+                            // Fullscreen 4-corner outward brackets
+                            (self.api.render_draw_line)(self.ren, cx - r, cy - r, cx - r + l, cy - r);
+                            (self.api.render_draw_line)(self.ren, cx - r, cy - r, cx - r, cy - r + l);
+                            (self.api.render_draw_line)(self.ren, cx + r, cy - r, cx + r - l, cy - r);
+                            (self.api.render_draw_line)(self.ren, cx + r, cy - r, cx + r, cy - r + l);
+                            (self.api.render_draw_line)(self.ren, cx - r, cy + r, cx - r + l, cy + r);
+                            (self.api.render_draw_line)(self.ren, cx - r, cy + r, cx - r, cy + r - l);
+                            (self.api.render_draw_line)(self.ren, cx + r, cy + r, cx + r - l, cy + r);
+                            (self.api.render_draw_line)(self.ren, cx + r, cy + r, cx + r, cy + r - l);
+                        } else {
+                            // Exit-fullscreen 4-corner inward arrows
+                            let o = (r / 2).max(2);
+                            (self.api.render_draw_line)(self.ren, cx - o, cy - o, cx - o - l, cy - o);
+                            (self.api.render_draw_line)(self.ren, cx - o, cy - o, cx - o, cy - o - l);
+                            (self.api.render_draw_line)(self.ren, cx + o, cy - o, cx + o + l, cy - o);
+                            (self.api.render_draw_line)(self.ren, cx + o, cy - o, cx + o, cy - o - l);
+                            (self.api.render_draw_line)(self.ren, cx - o, cy + o, cx - o - l, cy + o);
+                            (self.api.render_draw_line)(self.ren, cx - o, cy + o, cx - o, cy + o + l);
+                            (self.api.render_draw_line)(self.ren, cx + o, cy + o, cx + o + l, cy + o);
+                            (self.api.render_draw_line)(self.ren, cx + o, cy + o, cx + o, cy + o + l);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn present(&mut self) {
+        let mut ww = self.tex_w;
+        let mut wh = self.tex_h + self.nav_bar_h();
+        let mut ow = ww;
+        let mut oh = wh;
+        unsafe {
+            (self.api.get_window_size)(self.win, &mut ww, &mut wh);
             let _ = (self.api.get_renderer_output_size)(self.ren, &mut ow, &mut oh);
-            let dst = fit_rect(ow, oh, self.tex_w, self.tex_h);
+            let bar_out_h =
+                (NAV_BAR_H as f32 * (oh as f32 / wh.max(1) as f32)).round() as i32;
+            let dst = fit_rect(ow, (oh - bar_out_h).max(1), self.tex_w, self.tex_h);
             (self.api.set_render_draw_color)(self.ren, 0x0a, 0x0f, 0x1c, 0xff);
             (self.api.render_clear)(self.ren);
             (self.api.render_copy)(self.ren, self.tex, std::ptr::null(), &dst);
+            if bar_out_h > 0 {
+                self.draw_nav_bar(ow, oh, bar_out_h);
+            }
             (self.api.render_present)(self.ren);
         }
     }
@@ -465,11 +576,11 @@ impl NativeWindow {
 
     fn map_coords(&self, wx: i32, wy: i32) -> (f32, f32) {
         let mut ww = self.tex_w;
-        let mut wh = self.tex_h;
+        let mut wh = self.tex_h + self.nav_bar_h();
         unsafe {
             (self.api.get_window_size)(self.win, &mut ww, &mut wh);
         }
-        let dst = fit_rect(ww, wh, self.tex_w, self.tex_h);
+        let dst = fit_rect(ww, (wh - self.nav_bar_h()).max(1), self.tex_w, self.tex_h);
         let gx = ((wx - dst.x) as f32 / dst.w.max(1) as f32) * self.tex_w as f32;
         let gy = ((wy - dst.y) as f32 / dst.h.max(1) as f32) * self.tex_h as f32;
         (gx, gy)
@@ -500,6 +611,24 @@ impl NativeWindow {
                     self.last_mx = mx;
                     self.last_my = my;
                     if btn == SDL_BUTTON_LEFT {
+                        let mut ww = self.tex_w;
+                        let mut wh = self.tex_h + self.nav_bar_h();
+                        unsafe {
+                            (self.api.get_window_size)(self.win, &mut ww, &mut wh);
+                        }
+                        if my >= wh - NAV_BAR_H {
+                            let slot = ((mx.max(0) * 4) / ww.max(1)).clamp(0, 3);
+                            match slot {
+                                0 => return Some(WinEvent::Back),
+                                1 => return Some(WinEvent::Home),
+                                2 => return Some(WinEvent::Rotate),
+                                _ => {
+                                    self.toggle_fullscreen();
+                                    return Some(WinEvent::Exposed);
+                                }
+                            }
+                        }
+                        self.touch_active = true;
                         let (gx, gy) = self.map_coords(mx, my);
                         return Some(WinEvent::Touch(0, gx, gy));
                     } else if btn == SDL_BUTTON_RIGHT {
@@ -512,9 +641,23 @@ impl NativeWindow {
                     let my = ev.i32_at(24);
                     self.last_mx = mx;
                     self.last_my = my;
-                    if (state & SDL_BUTTON_LMASK) != 0 {
+                    let mut ww = self.tex_w;
+                    let mut wh = self.tex_h + self.nav_bar_h();
+                    unsafe {
+                        (self.api.get_window_size)(self.win, &mut ww, &mut wh);
+                    }
+                    let new_hover = if my >= wh - NAV_BAR_H {
+                        Some(((mx.max(0) * 4) / ww.max(1)).clamp(0, 3) as usize)
+                    } else {
+                        None
+                    };
+                    if self.touch_active && (state & SDL_BUTTON_LMASK) != 0 {
                         let (gx, gy) = self.map_coords(mx, my);
                         return Some(WinEvent::Touch(2, gx, gy));
+                    }
+                    if new_hover != self.hover_btn {
+                        self.hover_btn = new_hover;
+                        return Some(WinEvent::Exposed);
                     }
                 }
                 SDL_MOUSEBUTTONUP => {
@@ -523,7 +666,8 @@ impl NativeWindow {
                     let my = ev.i32_at(24);
                     self.last_mx = mx;
                     self.last_my = my;
-                    if btn == SDL_BUTTON_LEFT {
+                    if btn == SDL_BUTTON_LEFT && self.touch_active {
+                        self.touch_active = false;
                         let (gx, gy) = self.map_coords(mx, my);
                         return Some(WinEvent::Touch(1, gx, gy));
                     }
@@ -545,7 +689,10 @@ impl NativeWindow {
                     let kmod = ev.u32_at(24);
                     let shift = (kmod & 0x0003) != 0;
                     if down {
-                        if sym == 0x4000_0044 {
+                        if sym == 27 && self.fullscreen {
+                            self.toggle_fullscreen();
+                            return Some(WinEvent::Exposed);
+                        } else if sym == 0x4000_0044 {
                             // F11
                             self.toggle_fullscreen();
                             return Some(WinEvent::Exposed);
